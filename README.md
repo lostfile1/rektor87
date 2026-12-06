@@ -6,9 +6,9 @@ No Nginx reverse proxy, external asset CDN, or central account server is require
 
 ## Files
 
-* `rektor87_client_v70.go` — Raylib 3D desktop client (Linux, FreeBSD, OpenBSD, macOS, Windows)
-* `rektor87_server_v12.go` — Standalone single-port HTTP + WebSocket world server
-* `rektor87_npc_v25.go` — Headless AI/patrol NPC bot with optional `llama.cpp` (`llama-server`) integration and prop trading
+* `rektor87_client.go` — Raylib 3D desktop client (Linux, FreeBSD, OpenBSD, macOS, Windows)
+* `rektor87_server.go` — Standalone single-port HTTP + WebSocket world server
+* `rektor87_npc.go` — Headless AI/patrol NPC bot with optional `llama.cpp` (`llama-server`) integration and prop trading
 * `build.sh` — POSIX build and `go vet` verification script
 
 ## Quick Start
