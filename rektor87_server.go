@@ -480,7 +480,9 @@ func main() {
 		srv.loadPersistentProps()
 	}
 
-	go srv.watchLoop()
+	bgCtx, bgCancel := context.WithCancel(context.Background())
+	defer bgCancel()
+	go srv.watchLoop(bgCtx)
 	go srv.stdinAdminLoop()
 
 	mux := http.NewServeMux()
@@ -502,7 +504,7 @@ func main() {
 	}
 	if announceTarget != "" {
 		log.Printf("Announcing   : %s (every 60s)", announceTarget)
-		go srv.announceLoop()
+		go srv.announceLoop(bgCtx)
 	}
 
 	stop := make(chan os.Signal, 1)
@@ -524,6 +526,7 @@ func main() {
 	}()
 
 	<-stop
+	bgCancel()
 	log.Printf("Shutting down rektor87 dedicated server...")
 	srv.broadcast("", WireMsg{Type: "CHAT", Nick: "REKTOR87", Channel: "global", Text: "Server shutting down — saving world state...", Timestamp: time.Now().Unix()}, false)
 	srv.mu.Lock()
@@ -552,6 +555,9 @@ func (s *Rektor87Server) appendAuditLog(category, actorNick, actorPub, detail st
 	s.auditMu.Lock()
 	defer s.auditMu.Unlock()
 	p := filepath.Join(s.worldDir, "audit.log")
+	if st, err := os.Stat(p); err == nil && st.Size() > 5*1024*1024 {
+		_ = os.Rename(p, p+".1")
+	}
 	if f, err := os.OpenFile(p, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0644); err == nil {
 		_, _ = f.WriteString(line)
 		_ = f.Close()
@@ -800,17 +806,22 @@ func (s *Rektor87Server) syncHorrorWindowTick() {
 	}
 }
 
-func (s *Rektor87Server) watchLoop() {
+func (s *Rektor87Server) watchLoop(ctx context.Context) {
 	ticker := time.NewTicker(5 * time.Second)
 	defer ticker.Stop()
-	for range ticker.C {
-		s.reloadConfigFiles(false)
-		s.syncHorrorWindowTick()
-		s.scheduledAnnounceTick()
-		s.autoBackupTick()
-		s.idleTimeoutTick()
-		s.syncFederatedBanFeeds(false)
-		s.pruneStaleAssemblies()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			s.reloadConfigFiles(false)
+			s.syncHorrorWindowTick()
+			s.scheduledAnnounceTick()
+			s.autoBackupTick()
+			s.idleTimeoutTick()
+			s.syncFederatedBanFeeds(false)
+			s.pruneStaleAssemblies()
+		}
 	}
 }
 
@@ -1285,13 +1296,18 @@ func buildPlazaGLB(w, h, d float32) []byte {
 	return out
 }
 
-func (s *Rektor87Server) announceLoop() {
+func (s *Rektor87Server) announceLoop(ctx context.Context) {
 	httpClient := &http.Client{Timeout: 8 * time.Second}
 	s.postStatusPing(httpClient)
 	ticker := time.NewTicker(60 * time.Second)
 	defer ticker.Stop()
-	for range ticker.C {
-		s.postStatusPing(httpClient)
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			s.postStatusPing(httpClient)
+		}
 	}
 }
 

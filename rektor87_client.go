@@ -3546,6 +3546,9 @@ func main() {
 	ghostYawOff, ghostPitchOff, ghostRollOff, ghostYOff, ghostScale := float32(0), float32(0), float32(0), float32(0), float32(1.0)
 	ghostText := ""
 	ghostAnimClip, localManualClip, localActiveClip := 0, -1, 0
+	var ghostSurfNormal rl.Vector3
+	hasGhostSurfNormal := false
+	activePinName := "" 
 	emoteName := ""
 	emoteUntil := 0.0
 	showRangeRing := false
@@ -3958,12 +3961,13 @@ func main() {
 			buildRay := rl.NewRay(cam.Position, forward)
 			bestSurfDist := float32(10.0)
 			surfFound := false
-			var surfPt rl.Vector3
+			var surfPt, surfNorm rl.Vector3
 			for i := int32(0); i < worldModel.MeshCount; i++ {
 				hit := rl.GetRayCollisionMesh(buildRay, worldModel.GetMeshes()[i], worldModel.Transform)
 				if hit.Hit && hit.Distance >= 0.8 && hit.Distance < bestSurfDist {
 					bestSurfDist = hit.Distance
 					surfPt = hit.Point
+					surfNorm = hit.Normal
 					surfFound = true
 				}
 			}
@@ -3977,12 +3981,17 @@ func main() {
 				if hit := rl.GetRayCollisionBox(buildRay, box); hit.Hit && hit.Distance >= 0.8 && hit.Distance < bestSurfDist {
 					bestSurfDist = hit.Distance
 					surfPt = hit.Point
+					surfNorm = hit.Normal
 					surfFound = true
 				}
 			}
 			ns.mu.RUnlock()
 			if surfFound {
 				ghostPos = rl.NewVector3(surfPt.X, surfPt.Y+ghostYOff, surfPt.Z)
+				ghostSurfNormal = surfNorm
+				hasGhostSurfNormal = true
+			} else {
+				hasGhostSurfNormal = false
 			}
 		}
 		ghostYaw := float32(math.Atan2(float64(forward.X), float64(forward.Z))*(180.0/math.Pi)) + ghostYawOff
@@ -4789,6 +4798,15 @@ func main() {
 								ns.addChat("[SNAP]: No nearby prop within 6m to snap against.")
 							}
 						}
+						if rl.IsKeyPressed(rl.KeyN) && hasGhostSurfNormal {
+							nLen := float64(rl.Vector3Length(ghostSurfNormal))
+							if nLen > 0.001 {
+								n := rl.Vector3Normalize(ghostSurfNormal)
+								ghostPitchOff = float32(math.Atan2(float64(n.Z), math.Max(0.05, math.Abs(float64(n.Y)))) * (180.0 / math.Pi))
+								ghostRollOff = float32(-math.Atan2(float64(n.X), math.Max(0.05, math.Abs(float64(n.Y)))) * (180.0 / math.Pi))
+								ns.addChat(fmt.Sprintf("[ALIGN]: Matched surface normal (pitch=%.0f, roll=%.0f)", ghostPitchOff, ghostRollOff))
+							}
+						}
 						if rl.IsKeyPressed(rl.KeyR) {
 							ghostYawOff, ghostPitchOff, ghostRollOff, ghostYOff, ghostScale, ghostAnimClip = 0, 0, 0, 0, 1.0, 0
 							ns.addChat("[BUILD]: Reset prop rotation, tilt, height, scale, and anim")
@@ -5049,7 +5067,7 @@ func main() {
 					chatHistory = append(chatHistory, txt)
 					switch {
 					case txt == "/help":
-						ns.addChat("[HELP]: /help, /whois, /near, /inspect, /stack, /align, /recap, /glitch, /copyprop, /pasteprop, /pin, /pins, /tppin, /unpin, /quiet, /theme, /sky, /ignore, /unignore, /exportradius, /importworld, /prune, /reloadlua, /wave, /nod, /dance, /sit, /horror, /unglitch, /blockhash, /unblockhash, /pubkey, /copykey, /uploadavatar, /openavatars, /clear, /chatlog, /range, /portals, /clearmyprops, /labelprop, /exportworld, /nick, /say, /w, /me, /outfit, /connect")
+						ns.addChat("[HELP]: /help, /whois, /near, /inspect, /stack, /align, /recap, /glitch, /copyprop, /pasteprop, /pin, /pins, /tppin, /unpin, /delpin, /renamepin, /quiet, /theme, /sky, /ignore, /unignore, /exportradius, /importworld, /prune, /reloadlua, /wave, /nod, /dance, /sit, /horror, /unglitch, /blockhash, /unblockhash, /pubkey, /copykey, /uploadavatar, /openavatars, /clear, /chatlog, /range, /portals, /clearmyprops, /labelprop, /exportworld, /nick, /say, /w, /me, /outfit, /connect")
 						ns.addChat("[ADMIN]: /setspawn, /setenv, /setmotd, /setplacement, /horrormode, /addportal, /delportal, /clearportals, /setradio, /clearradio, /banfeed, /federatedbans, /blockhash, /unblockhash, /backupprops, /backups, /restoreprops, /maxplayers, /admins, /whois, /addadmin, /unban, /kick, /ban, /clearprops")
 					case txt == "/inspect":
 						lookRay := rl.NewRay(cam.Position, rl.Vector3Normalize(rl.Vector3Subtract(cam.Target, cam.Position)))
@@ -5836,6 +5854,7 @@ func main() {
 									cam.Target = rl.Vector3Add(destPos, curLook)
 									velY = 0
 									warped = true
+									activePinName = parts[1]
 									ns.addChat(fmt.Sprintf("[TPPIN]: Warped to pin %q.", parts[1]))
 								}
 								break
@@ -5845,8 +5864,8 @@ func main() {
 							sfx.Play(sfx.errorSnd, cfg.AmbientVol)
 							ns.addChat("[TPPIN]: Pin not found on this world: " + qPin)
 						}
-					case strings.HasPrefix(txt, "/unpin "):
-						pName := strings.TrimSpace(strings.TrimPrefix(txt, "/unpin "))
+					case strings.HasPrefix(txt, "/delpin ") || strings.HasPrefix(txt, "/unpin "):
+						pName := strings.TrimSpace(strings.TrimPrefix(strings.TrimPrefix(txt, "/delpin "), "/unpin "))
 						srvNorm := normalizeServerAddr(activeServer)
 						var kept []string
 						removed := 0
@@ -5854,6 +5873,9 @@ func main() {
 							parts := strings.SplitN(pRaw, "|", 3)
 							if len(parts) == 3 && strings.EqualFold(normalizeServerAddr(parts[0]), srvNorm) && strings.EqualFold(parts[1], pName) {
 								removed++
+								if strings.EqualFold(activePinName, parts[1]) {
+									activePinName = ""
+								}
 								continue
 							}
 							kept = append(kept, pRaw)
@@ -5861,6 +5883,31 @@ func main() {
 						cfg.WaypointPins = kept
 						saveClientSettings(settingsPath, cfg)
 						ns.addChat(fmt.Sprintf("[PIN]: Removed %d pin(s) matching %q.", removed, pName))
+					case strings.HasPrefix(txt, "/renamepin "):
+						restPin := strings.TrimSpace(strings.TrimPrefix(txt, "/renamepin "))
+						partsArg := strings.Fields(restPin)
+						if len(partsArg) < 2 {
+							ns.addChat("[PIN]: Usage: /renamepin <old_name> <new_name>")
+						} else {
+							oldN := partsArg[0]
+							newN := sanitizeText(strings.Join(partsArg[1:], "_"), 18)
+							srvNorm := normalizeServerAddr(activeServer)
+							renamed := 0
+							for i, pRaw := range cfg.WaypointPins {
+								parts := strings.SplitN(pRaw, "|", 3)
+								if len(parts) == 3 && strings.EqualFold(normalizeServerAddr(parts[0]), srvNorm) && strings.EqualFold(parts[1], oldN) {
+									cfg.WaypointPins[i] = fmt.Sprintf("%s|%s|%s", parts[0], newN, parts[2])
+									if strings.EqualFold(activePinName, parts[1]) {
+										activePinName = newN
+									}
+									renamed++
+								}
+							}
+							if renamed > 0 {
+								saveClientSettings(settingsPath, cfg)
+							}
+							ns.addChat(fmt.Sprintf("[PIN]: Renamed %d pin(s) %q -> %q.", renamed, oldN, newN))
+						}
 					case txt == "/stack":
 						if lookedAt == nil || lookedAt.Kind != "prop" {
 							ns.addChat("[STACK]: Look directly at a prop within 8m to stack a copy on top.")
@@ -6580,6 +6627,36 @@ func main() {
 			nearestHint = fmt.Sprintf("Nearest Peer: %s (%.1fm)", bestPeerLbl, bestPeerD)
 		} else if cfg.ShowWaypoint {
 			srvNorm := normalizeServerAddr(activeServer)
+			for _, pinRaw := range cfg.WaypointPins {
+				parts := strings.SplitN(pinRaw, "|", 3)
+				if len(parts) == 3 && strings.EqualFold(normalizeServerAddr(parts[0]), srvNorm) && activePinName != "" && strings.EqualFold(parts[1], activePinName) {
+					var px, py, pz float32
+					if _, err := fmt.Sscanf(parts[2], "%f,%f,%f", &px, &py, &pz); err == nil {
+						dx := px - headPos.X
+						dz := pz - headPos.Z
+						dPin := float32(math.Hypot(float64(dx), float64(dz)))
+						flatFwd := rl.Vector3Normalize(rl.NewVector3(lookVec.X, 0, lookVec.Z))
+						flatRight := rl.Vector3Normalize(rl.NewVector3(-flatFwd.Z, 0, flatFwd.X))
+						var toDir rl.Vector3
+						if dPin > 0.01 {
+							toDir = rl.NewVector3(dx/dPin, 0, dz/dPin)
+						}
+						fwdDot := rl.Vector3DotProduct(flatFwd, toDir)
+						sideDot := rl.Vector3DotProduct(flatRight, toDir)
+						arrow := "^"
+						if fwdDot < -0.35 {
+							arrow = "v"
+						} else if sideDot > 0.35 {
+							arrow = ">"
+						} else if sideDot < -0.35 {
+							arrow = "<"
+						}
+						nearestHint = fmt.Sprintf("Pin %s [%s]: %.1fm", sanitizeText(parts[1], 14), arrow, dPin)
+					}
+					break
+				}
+			}
+			srvNorm = normalizeServerAddr(activeServer)
 			for _, pinRaw := range cfg.WaypointPins {
 				parts := strings.SplitN(pinRaw, "|", 3)
 				if len(parts) == 3 && strings.EqualFold(normalizeServerAddr(parts[0]), srvNorm) {

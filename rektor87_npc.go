@@ -268,6 +268,7 @@ type NPCBot struct {
 	pendingWPLine     string
 	propReactLines    []string
 	lastPropReactAt   time.Time
+	lastLeaveChatAt   time.Time
 	maxPropsPerPlayer int
 	peerGiveCount     map[string]int
 	proximityGreeting string
@@ -2055,9 +2056,19 @@ func main() {
 			case "LEAVE":
 				pk := strings.ToLower(strings.TrimSpace(msg.PubKey))
 				bot.mu.Lock()
+				var departLine string
+				if lp, okP := bot.peers[pk]; okP && len(lp.Pos) == 3 && !strings.HasPrefix(lp.Nick, "[NPC]") {
+					if math.Hypot(float64(lp.Pos[0]-bot.pos[0]), float64(lp.Pos[2]-bot.pos[2])) <= 12.0 && time.Since(bot.lastLeaveChatAt) >= 25*time.Second {
+						bot.lastLeaveChatAt = time.Now()
+						departLine = fmt.Sprintf("Safe travels, %s.", lp.Nick)
+					}
+				}
 				delete(bot.peers, pk)
 				delete(bot.chatHistory, pk)
 				bot.mu.Unlock()
+				if departLine != "" {
+					_ = bot.sendJSON(NPCWireMsg{Type: "CHAT", Channel: "proximity", Text: departLine})
+				}
 			case "PROP_INTERACT":
 				pk := strings.ToLower(strings.TrimSpace(msg.PubKey))
 				if pk != "" && pk != kp.PubHex() {
@@ -2229,10 +2240,15 @@ func main() {
 						case llmSem <- struct{}{}:
 							bot.mu.Lock()
 							histSnap := append([]LlamaChatMessage(nil), bot.chatHistory[speakerKey]...)
+							glitchAct := bot.isNightGlitchWindowLocked(time.Now())
+							var propNames []string
+							for pn := range bot.propsByName {
+								propNames = append(propNames, pn)
+							}
 							bot.mu.Unlock()
 							nearJSON, _ := json.Marshal(near)
-							prompt := fmt.Sprintf("Channel=%s | Speaker=%s | Mode=%s | Nearby=%s | Message: %s",
-								msg.Channel, msg.Nick, curMode, string(nearJSON), msg.Text)
+							prompt := fmt.Sprintf("Channel=%s | Speaker=%s | Mode=%s | Glitch=%v | Props=[%s] | Nearby=%s | Message: %s",
+								msg.Channel, msg.Nick, curMode, glitchAct, strings.Join(propNames, ","), string(nearJSON), msg.Text)
 							go func(sKey, userText, p string, hist []LlamaChatMessage) {
 								defer func() {
 									_ = recover()
