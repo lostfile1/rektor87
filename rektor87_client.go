@@ -1589,6 +1589,8 @@ type SFXBank struct {
 	placeSound   rl.Sound
 	interactSnd  rl.Sound
 	tradeSound   rl.Sound
+	stackSound   rl.Sound
+	beaconSound  rl.Sound
 	portalSound  rl.Sound
 	horrorSting  rl.Sound
 	glitchSnd    rl.Sound
@@ -1660,6 +1662,18 @@ func newSFXBank() *SFXBank {
 		}
 		return env * 0.28 * math.Sin(2*math.Pi*freq*t)
 	}))
+	bank.stackSound = loadSynthWAVSound(buildProceduralWAV(sr, 0.12, func(t, nt float64) float64 {
+		env := math.Pow(1.0-nt, 2.0)
+		return env * 0.25 * math.Sin(2*math.Pi*(260.0+180.0*nt)*t)
+	}))
+	bank.beaconSound = loadSynthWAVSound(buildProceduralWAV(sr, 0.22, func(t, nt float64) float64 {
+		env := math.Pow(1.0-nt, 1.5)
+		freq := 880.0
+		if nt > 0.5 {
+			freq = 1174.66
+		}
+		return env * 0.20 * math.Sin(2*math.Pi*freq*t)
+	}))
 	bank.tradeSound = loadSynthWAVSound(buildProceduralWAV(sr, 0.34, func(t, nt float64) float64 {
 		env := math.Pow(1.0-nt, 1.4)
 		f := 587.33
@@ -1722,7 +1736,7 @@ func (b *SFXBank) Close() {
 		return
 	}
 	b.ready = false
-	for _, s := range []rl.Sound{b.stepSound, b.jumpSnd, b.placeSound, b.interactSnd, b.tradeSound, b.portalSound, b.horrorSting, b.glitchSnd, b.keyClick, b.equipSnd, b.errorSnd} {
+	for _, s := range []rl.Sound{b.stepSound, b.jumpSnd, b.placeSound, b.stackSound, b.beaconSound, b.interactSnd, b.tradeSound, b.portalSound, b.horrorSting, b.glitchSnd, b.keyClick, b.equipSnd, b.errorSnd} {
 		if s.FrameCount > 0 {
 			rl.UnloadSound(s)
 		}
@@ -3548,7 +3562,8 @@ func main() {
 	ghostAnimClip, localManualClip, localActiveClip := 0, -1, 0
 	var ghostSurfNormal rl.Vector3
 	hasGhostSurfNormal := false
-	activePinName := "" 
+	activePinName := ""
+	lastBeaconPingAt := 0.0
 	emoteName := ""
 	emoteUntil := 0.0
 	showRangeRing := false
@@ -4636,7 +4651,7 @@ func main() {
 					if rl.IsKeyPressed(rl.KeyB) {
 						snapToGrid = !snapToGrid
 					}
-					if rl.IsKeyPressed(rl.KeyN) && len(propInv) > 1 {
+					if rl.IsKeyPressed(rl.KeyN) && !hasGhostSurfNormal && len(propInv) > 1 {
 						propIdx = (propIdx + 1) % len(propInv)
 					}
 					if rl.IsKeyPressed(rl.KeyH) {
@@ -5067,7 +5082,7 @@ func main() {
 					chatHistory = append(chatHistory, txt)
 					switch {
 					case txt == "/help":
-						ns.addChat("[HELP]: /help, /whois, /near, /inspect, /stack, /align, /recap, /glitch, /copyprop, /pasteprop, /pin, /pins, /tppin, /unpin, /delpin, /renamepin, /quiet, /theme, /sky, /ignore, /unignore, /exportradius, /importworld, /prune, /reloadlua, /wave, /nod, /dance, /sit, /horror, /unglitch, /blockhash, /unblockhash, /pubkey, /copykey, /uploadavatar, /openavatars, /clear, /chatlog, /range, /portals, /clearmyprops, /labelprop, /exportworld, /nick, /say, /w, /me, /outfit, /connect")
+						ns.addChat("[HELP]: /help, /whois, /near, /inspect, /stack, /align, /recap, /glitch, /copyprop, /pasteprop, /pin, /pins, /tppin, /unpin, /delpin, /renamepin, /quiet, /theme, /sky, /ignore, /unignore, /exportradius, /importworld, /stamp, /prune, /reloadlua, /wave, /nod, /dance, /sit, /horror, /unglitch, /blockhash, /unblockhash, /pubkey, /copykey, /uploadavatar, /openavatars, /clear, /chatlog, /range, /portals, /clearmyprops, /labelprop, /exportworld, /nick, /say, /w, /me, /outfit, /connect")
 						ns.addChat("[ADMIN]: /setspawn, /setenv, /setmotd, /setplacement, /horrormode, /addportal, /delportal, /clearportals, /setradio, /clearradio, /banfeed, /federatedbans, /blockhash, /unblockhash, /backupprops, /backups, /restoreprops, /maxplayers, /admins, /whois, /addadmin, /unban, /kick, /ban, /clearprops")
 					case txt == "/inspect":
 						lookRay := rl.NewRay(cam.Position, rl.Vector3Normalize(rl.Vector3Subtract(cam.Target, cam.Position)))
@@ -5220,6 +5235,86 @@ func main() {
 							importedCnt++
 						}
 						ns.addChat(fmt.Sprintf("[IMPORT]: Imported %d prop(s) from %s", importedCnt, filepath.Base(rawPath)))
+					case strings.HasPrefix(txt, "/stamp "):
+						if manifest.Rules.PlacementMode == "forbid" {
+							sfx.Play(sfx.errorSnd, cfg.AmbientVol)
+							ns.addChat("[STAMP ERR]: Prop placement is disabled in this world.")
+							break
+						}
+						rawPath := strings.TrimSpace(strings.TrimPrefix(txt, "/stamp "))
+						if !filepath.IsAbs(rawPath) {
+							if _, stErr := os.Stat(rawPath); stErr != nil {
+								rawPath = filepath.Join(exportsDir, rawPath)
+							}
+						}
+						rawBytes, err := os.ReadFile(rawPath)
+						if err != nil {
+							ns.addChat("[STAMP ERR]: Could not read blueprint: " + err.Error())
+							break
+						}
+						type stampProp struct {
+							Hash     string    `toml:"hash"`
+							Text     string    `toml:"text"`
+							Pos      []float32 `toml:"pos"`
+							Yaw      float32   `toml:"yaw"`
+							Pitch    float32   `toml:"pitch"`
+							Roll     float32   `toml:"roll"`
+							Scale    float32   `toml:"scale"`
+							AnimClip int       `toml:"anim_clip"`
+						}
+						var bpDoc struct {
+							Props []stampProp `toml:"props"`
+						}
+						if _, err := toml.Decode(string(rawBytes), &bpDoc); err != nil || len(bpDoc.Props) == 0 || !finiteVec3(bpDoc.Props[0].Pos) {
+							ns.addChat("[STAMP ERR]: Blueprint missing valid [[props]] entry with 3D pos.")
+							break
+						}
+						anchor := rl.NewVector3(bpDoc.Props[0].Pos[0], bpDoc.Props[0].Pos[1], bpDoc.Props[0].Pos[2])
+						destOrigin := rl.NewVector3(headPos.X+forward.X*3.0, headPos.Y-1.65, headPos.Z+forward.Z*3.0)
+						stamped := 0
+						for _, sp := range bpDoc.Props {
+							hLower := strings.ToLower(strings.TrimSpace(sp.Hash))
+							if !isValidHex64(hLower) || !finiteVec3(sp.Pos) {
+								continue
+							}
+							offX := sp.Pos[0] - anchor.X
+							offY := sp.Pos[1] - anchor.Y
+							offZ := sp.Pos[2] - anchor.Z
+							posOut := rl.NewVector3(destOrigin.X+offX, destOrigin.Y+offY, destOrigin.Z+offZ)
+							sc := clampFloat32(sanitizeFloat32(sp.Scale, 1.0), 0.25, 25.0)
+							idBytes := make([]byte, 8)
+							_, _ = rand.Read(idBytes)
+							pid := hex.EncodeToString(idBytes)
+							wp := &WorldProp{
+								PropID: pid, Owner: kp.PubHex(), Hash: hLower, Text: sanitizeText(sp.Text, 80),
+								Pos: posOut, Yaw: sanitizeFloat32(sp.Yaw, 0), Pitch: sanitizeFloat32(sp.Pitch, 0), Roll: sanitizeFloat32(sp.Roll, 0),
+								Scale: sc, AnimClip: sp.AnimClip,
+							}
+							ns.mu.Lock()
+							ns.props[pid] = wp
+							needReq := false
+							if !ns.requested[hLower] {
+								ns.requested[hLower] = true
+								if _, err := os.Stat(filepath.Join(cacheDir, hLower+".glb")); err == nil {
+									ns.readyModels = append(ns.readyModels, hLower)
+								} else {
+									needReq = true
+								}
+							}
+							ns.mu.Unlock()
+							if needReq {
+								ns.sendJSON(WireMsg{Type: "REQ_ASSET", Hash: hLower})
+							}
+							ownedProps = append(ownedProps, pid)
+							ns.sendJSON(WireMsg{
+								Type: "PROP_SPAWN", PropID: pid, Hash: hLower, Text: wp.Text,
+								Pos: []float32{posOut.X, posOut.Y, posOut.Z}, Yaw: wp.Yaw, Pitch: wp.Pitch, Roll: wp.Roll,
+								Scale: sc, AnimClip: wp.AnimClip,
+							})
+							stamped++
+						}
+						sfx.Play(sfx.placeSound, cfg.AmbientVol)
+						ns.addChat(fmt.Sprintf("[STAMP]: Stamped %d prop(s) from %s", stamped, filepath.Base(rawPath)))
 					case txt == "/reloadlua":
 						if luaEnv != nil {
 							luaEnv.Close()
@@ -5938,7 +6033,7 @@ func main() {
 								if len(ownedProps) > 16 {
 									ownedProps = ownedProps[len(ownedProps)-16:]
 								}
-								sfx.Play(sfx.placeSound, cfg.AmbientVol)
+								sfx.Play(sfx.stackSound, cfg.AmbientVol)
 								ns.sendJSON(WireMsg{
 									Type: "PROP_SPAWN", PropID: pid, Hash: src.Hash, Text: src.Text,
 									Pos: []float32{newPos.X, newPos.Y, newPos.Z}, Yaw: src.Yaw, Pitch: src.Pitch, Roll: src.Roll, Scale: src.Scale, AnimClip: src.AnimClip,
@@ -6339,16 +6434,35 @@ func main() {
 			rl.DrawBoundingBox(lookedAt.Box, hlCol)
 		}
 
+		tDraw := rl.GetTime()
 		for _, pr := range snapProps {
 			if cfg.BlockedHashes[strings.ToLower(pr.Hash)] {
 				continue
 			}
+			dPos := pr.Pos
+			dYaw := pr.Yaw
+			lowLbl := strings.ToLower(pr.Text)
+			if strings.Contains(lowLbl, "[spin]") {
+				dYaw += float32(tDraw * 45.0)
+			}
+			if strings.Contains(lowLbl, "[bob]") {
+				dPos.Y += float32(math.Sin(tDraw*2.5+float64(len(pr.PropID)))) * 0.14
+			}
+			isBeacon := strings.HasPrefix(strings.ToUpper(strings.TrimSpace(pr.Text)), "BEACON:") || strings.HasPrefix(strings.ToUpper(strings.TrimSpace(pr.Text)), "SIGNAL:")
+			if isBeacon {
+				pulseR := float32(1.2 + math.Mod(tDraw*1.8, 3.2))
+				rl.DrawCircle3D(rl.NewVector3(dPos.X, dPos.Y+0.15, dPos.Z), pulseR, rl.NewVector3(1, 0, 0), 90, rl.Fade(rl.SkyBlue, 0.55))
+				if rl.Vector3Distance(headPos, dPos) <= 6.0 && tDraw-lastBeaconPingAt >= 8.0 {
+					lastBeaconPingAt = tDraw
+					sfx.Play(sfx.beaconSound, cfg.AmbientVol*0.65)
+				}
+			}
 			if m, ok := models[pr.Hash]; ok && m.MeshCount > 0 {
 				poseModelAnimClip(m, anims[pr.Hash], pr.AnimClip, int32(len(pr.PropID)*7))
-				drawModelEuler(m, pr.Pos, pr.Yaw, pr.Pitch, pr.Roll, pr.Scale, rl.White)
+				drawModelEuler(m, dPos, dYaw, pr.Pitch, pr.Roll, pr.Scale, rl.White)
 			} else {
 				hBox := float32(0.8) * clampFloat32(pr.Scale, 0.25, 25.0)
-				rl.DrawCubeWires(pr.Pos, hBox, hBox, hBox, rl.Gold)
+				rl.DrawCubeWires(dPos, hBox, hBox, hBox, rl.Gold)
 			}
 			if ghostActive {
 				rl.DrawSphereWires(pr.Pos, 0.22, 8, 8, rl.SkyBlue)
@@ -6489,6 +6603,16 @@ func main() {
 						rl.DrawSphere(eyeR, 0.025, rl.Red)
 					}
 				}
+			}
+			for mi := 0; mi < 14; mi++ {
+				ang := float64(mi)*0.45 + tNow*0.5
+				mRad := float32(3.0 + float64(mi%5)*2.2)
+				mPos := rl.NewVector3(
+					headPos.X+float32(math.Cos(ang))*mRad,
+					(headPos.Y-0.6)+float32(math.Sin(tNow*1.7+float64(mi)))*1.4,
+					headPos.Z+float32(math.Sin(ang))*mRad,
+				)
+				rl.DrawPoint3D(mPos, rl.Fade(rl.Red, 0.7))
 			}
 		}
 		rl.EndMode3D()

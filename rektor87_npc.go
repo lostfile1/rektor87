@@ -273,9 +273,13 @@ type NPCBot struct {
 	peerGiveCount     map[string]int
 	proximityGreeting string
 	greetedPeers      map[string]time.Time
+	loreLines         []string
 	idleLines         []string
 	idleInterval      time.Duration
 	nextIdleChatAt    time.Time
+	loreIdx           int
+	lingerSince       map[string]time.Time
+	lastLingerLineAt  time.Time
 	keywordTriggers   map[string]AgentAction
 	memoryPath        string
 	schedule          []NPCScheduleSlot
@@ -1179,6 +1183,7 @@ type NPCConfig struct {
 	WaypointLines     []string               `json:"waypoint_lines,omitempty"`
 	WaypointDwellSec  int                    `json:"waypoint_dwell_sec,omitempty"`
 	PropReactLines    []string               `json:"prop_react_lines,omitempty"`
+	LoreLines         []string               `json:"lore_lines,omitempty"`
 	IdleLines         []string               `json:"idle_lines,omitempty"`
 	IdleIntervalSec   int                    `json:"idle_interval_sec,omitempty"`
 	KeywordTriggers   map[string]AgentAction `json:"keyword_triggers,omitempty"`
@@ -1497,9 +1502,11 @@ func main() {
 		peerGiveCount:     make(map[string]int),
 		proximityGreeting: strings.TrimSpace(cfg.ProximityGreeting),
 		greetedPeers:      make(map[string]time.Time),
+		loreLines:         cfg.LoreLines,
 		idleLines:         cfg.IdleLines,
 		idleInterval:      time.Duration(maxIntNPC(15, cfg.IdleIntervalSec)) * time.Second,
 		nextIdleChatAt:    time.Now().Add(20 * time.Second),
+		lingerSince:       make(map[string]time.Time),
 		keywordTriggers:   cfg.KeywordTriggers,
 		schedule:          cfg.Schedule,
 		activeSchedIdx:    -1,
@@ -1904,6 +1911,23 @@ func main() {
 					Scale:      bot.avatarScale,
 				}
 				var idleMsg string
+				var lingerMsg string
+				for pub, p := range bot.peers {
+					if len(p.Pos) != 3 || strings.HasPrefix(p.Nick, "[NPC]") {
+						continue
+					}
+					if math.Hypot(float64(p.Pos[0]-bot.pos[0]), float64(p.Pos[2]-bot.pos[2])) <= 4.5 {
+						if seenAt, okL := bot.lingerSince[pub]; !okL {
+							bot.lingerSince[pub] = now
+						} else if now.Sub(seenAt) >= 15*time.Second && time.Since(bot.lastLingerLineAt) >= 45*time.Second {
+							bot.lastLingerLineAt = now
+							bot.lingerSince[pub] = now
+							lingerMsg = fmt.Sprintf("Still hanging around, %s?", p.Nick)
+						}
+					} else {
+						delete(bot.lingerSince, pub)
+					}
+				}
 				if len(bot.idleLines) > 0 && !bot.glitchBurstActive && now.After(bot.nextIdleChatAt) {
 					hasNearbyHuman := false
 					for _, p := range bot.peers {
@@ -1915,7 +1939,16 @@ func main() {
 						}
 					}
 					if hasNearbyHuman {
-						idleMsg = bot.idleLines[rng.Intn(len(bot.idleLines))]
+						if len(bot.loreLines) > 0 && rng.Float64() < 0.45 {
+							lLine := bot.loreLines[bot.loreIdx%len(bot.loreLines)]
+							bot.loreIdx++
+							if bot.isNightGlitchWindowLocked(now) {
+								lLine = "[STATIC] " + lLine
+							}
+							idleMsg = lLine
+						} else {
+							idleMsg = bot.idleLines[rng.Intn(len(bot.idleLines))]
+						}
 						bot.nextIdleChatAt = now.Add(bot.idleInterval)
 					}
 				}
@@ -1945,6 +1978,8 @@ func main() {
 				}
 				if greetMsg != "" {
 					_ = bot.sendJSON(NPCWireMsg{Type: "CHAT", Channel: "proximity", Text: greetMsg})
+				} else if lingerMsg != "" {
+					_ = bot.sendJSON(NPCWireMsg{Type: "CHAT", Channel: "proximity", Text: lingerMsg})
 				} else if idleMsg != "" {
 					_ = bot.sendJSON(NPCWireMsg{Type: "CHAT", Channel: "proximity", Text: idleMsg})
 				}
@@ -2065,6 +2100,7 @@ func main() {
 				}
 				delete(bot.peers, pk)
 				delete(bot.chatHistory, pk)
+				delete(bot.lingerSince, pk)
 				bot.mu.Unlock()
 				if departLine != "" {
 					_ = bot.sendJSON(NPCWireMsg{Type: "CHAT", Channel: "proximity", Text: departLine})

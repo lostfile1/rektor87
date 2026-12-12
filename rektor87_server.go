@@ -495,6 +495,11 @@ func main() {
 		IdleTimeout:       120 * time.Second,
 	}
 
+	log.Printf("  ____  _____ _  _______ ___  ____   ___ _____ ")
+	log.Printf(" |  _ \\| ____| |/ /_   _/ _ \\|  _ \\ / _ \\___  |")
+	log.Printf(" | |_) |  _| | ' /  | || | | | |_) | (_) | / / ")
+	log.Printf(" |  _ <| |___| . \\  | || |_| |  _ < > _ < / /  ")
+	log.Printf(" |_| \\_\\_____|_|\\_\\ |_| \\___/|_| \\_\\___//_/   ")
 	log.Printf("rektor87 dedicated server v%d listening on %s (domain=%s, placement=%s)",
 		ProtocolVersion, *addr, resolvedDomain, *placement)
 	log.Printf("World folder : %s (log=%s, verbose=%v)", *worldDir, logPath, *verboseFlag)
@@ -641,7 +646,7 @@ func (s *Rektor87Server) stdinAdminLoop() {
 				for _, pr := range restored {
 					s.broadcast("", pr, false)
 				}
-				log.Printf("Restored %d props from backups/%s", len(restored), filepath.Base(arg))
+				log.Printf("Snapshot rollback from backups/%s: previous=%d props -> restored=%d props", filepath.Base(arg), len(oldIDs), len(restored))
 			}
 		case strings.HasPrefix(line, "unban "):
 			tok := strings.TrimSpace(strings.TrimPrefix(line, "unban "))
@@ -3008,7 +3013,7 @@ func (s *Rektor87Server) handleWS(w http.ResponseWriter, r *http.Request) {
 					s.mu.Unlock()
 					if updatedProp != nil {
 						s.broadcast("", *updatedProp, false)
-						cc.enqueueJSON(WireMsg{Type: "CHAT", Nick: "REKTOR87", Channel: "whisper", Text: fmt.Sprintf("Transferred prop %s ownership to %s.", updatedProp.PropID[:min(6, len(updatedProp.PropID))], targetNick), Timestamp: time.Now().Unix()}, false)
+						cc.enqueueJSON(WireMsg{Type: "CHAT", Nick: "REKTOR87", Channel: "whisper", Text: fmt.Sprintf("Transferred prop %s ownership to %s.", updatedProp.PropID[:minInt(6, len(updatedProp.PropID))], targetNick), Timestamp: time.Now().Unix()}, false)
 					} else {
 						cc.enqueueJSON(WireMsg{Type: "CHAT", Nick: "REKTOR87", Channel: "whisper", Text: "Usage: /giveprop <prop_id_prefix> <online_nick|pubkey>", Timestamp: time.Now().Unix()}, false)
 					}
@@ -3312,7 +3317,7 @@ func (s *Rektor87Server) handleAdminCommand(cc *ClientConn, cmd string) {
 		for _, pr := range restored {
 			s.broadcast("", pr, false)
 		}
-		cc.enqueueJSON(WireMsg{Type: "CHAT", Nick: "REKTOR87", Channel: "whisper", Text: fmt.Sprintf("Restored %d props from backups/%s.", len(restored), filepath.Base(arg)), Timestamp: time.Now().Unix()}, false)
+		cc.enqueueJSON(WireMsg{Type: "CHAT", Nick: "REKTOR87", Channel: "whisper", Text: fmt.Sprintf("Rollback complete from backups/%s (%d previous -> %d restored props).", filepath.Base(arg), len(oldIDs), len(restored)), Timestamp: time.Now().Unix()}, false)
 	case cmd == "/bans":
 		s.mu.RLock()
 		kCnt, ipCnt, hwCnt, fedCnt := len(s.bannedKeys), len(s.bannedIPs), len(s.bannedHWIDs), len(s.fedBannedKeys)
@@ -3758,4 +3763,11 @@ func loadFlatSet(path string) map[string]bool {
 		set[strings.ToLower(fields[0])] = true
 	}
 	return set
+}
+
+func minInt(a, b int) int {
+	if a < b {
+		return a
+	}
+	return b
 }
