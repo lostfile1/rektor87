@@ -43,6 +43,8 @@ type NPCWireMsg struct {
 	ProtoVersion int       `json:"proto_version,omitempty"`
 	Capabilities []string  `json:"capabilities,omitempty"`
 	Nonce        string    `json:"nonce,omitempty"`
+	PowBits      int       `json:"pow_bits,omitempty"`
+	PowNonce     uint64    `json:"pow_nonce,omitempty"`
 	Timestamp    int64     `json:"timestamp,omitempty"`
 	PubKey       string    `json:"pubkey,omitempty"`
 	HWID         string    `json:"hwid,omitempty"`
@@ -173,6 +175,40 @@ func (kp *NPCKeypair) PubHex() string {
 func (kp *NPCKeypair) signTransfer(assetHash, targetPub string) string {
 	msg := fmt.Sprintf("rektor87-transfer:%s:%s", strings.ToLower(strings.TrimSpace(assetHash)), strings.ToLower(strings.TrimSpace(targetPub)))
 	return base64.StdEncoding.EncodeToString(ed25519.Sign(kp.PrivKey, []byte(msg)))
+}
+
+
+func solveNPCPoW(nonce, pubHex string, bits int) uint64 {
+	if bits <= 0 {
+		return 0
+	}
+	if bits > 24 {
+		bits = 24
+	}
+	pubLow := strings.ToLower(strings.TrimSpace(pubHex))
+	cleanNonce := strings.TrimSpace(nonce)
+	fullBytes := bits / 8
+	remBits := bits % 8
+	mask := byte(0xFF << (8 - remBits))
+	var counter uint64
+	for {
+		msg := fmt.Sprintf("rektor87-pow:%s:%s:%d", cleanNonce, pubLow, counter)
+		sum := sha256.Sum256([]byte(msg))
+		ok := true
+		for i := 0; i < fullBytes; i++ {
+			if sum[i] != 0 {
+				ok = false
+				break
+			}
+		}
+		if ok && remBits > 0 && (sum[fullBytes]&mask) != 0 {
+			ok = false
+		}
+		if ok {
+			return counter
+		}
+		counter++
+	}
 }
 
 func loadAndValidateGLB(path string) (string, []byte, error) {
@@ -2013,12 +2049,14 @@ func main() {
 		avHash := bot.avatarHash
 		bot.mu.Unlock()
 
+		powCounter := solveNPCPoW(ch.Nonce, kp.PubHex(), ch.PowBits)
 		_ = conn.SetWriteDeadline(time.Now().Add(5 * time.Second))
 		auth := NPCWireMsg{
 			Type:         "AUTH",
 			ProtoVersion: NPCProtoVersion,
 			Capabilities: []string{"3d_glb", "props"},
 			Nonce:        ch.Nonce,
+			PowNonce:     powCounter,
 			Timestamp:    ch.Timestamp,
 			PubKey:       kp.PubHex(),
 			Nick:         bot.nick,

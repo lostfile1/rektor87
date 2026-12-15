@@ -279,6 +279,40 @@ func (kp *Keypair) MintAssetLicense(assetHash, ownerPub string, transferable boo
 	return lic, nil
 }
 
+
+func solvePoWChallenge(nonce, pubHex string, bits int) uint64 {
+	if bits <= 0 {
+		return 0
+	}
+	if bits > 24 {
+		bits = 24
+	}
+	pubLow := strings.ToLower(strings.TrimSpace(pubHex))
+	cleanNonce := strings.TrimSpace(nonce)
+	fullBytes := bits / 8
+	remBits := bits % 8
+	mask := byte(0xFF << (8 - remBits))
+	var counter uint64
+	for {
+		msg := fmt.Sprintf("rektor87-pow:%s:%s:%d", cleanNonce, pubLow, counter)
+		sum := sha256.Sum256([]byte(msg))
+		ok := true
+		for i := 0; i < fullBytes; i++ {
+			if sum[i] != 0 {
+				ok = false
+				break
+			}
+		}
+		if ok && remBits > 0 && (sum[fullBytes]&mask) != 0 {
+			ok = false
+		}
+		if ok {
+			return counter
+		}
+		counter++
+	}
+}
+
 func fileSHA256(b []byte) string {
 	sum := sha256.Sum256(b)
 	return hex.EncodeToString(sum[:])
@@ -703,6 +737,8 @@ type WireMsg struct {
 	ProtoVersion int           `json:"proto_version,omitempty"`
 	Capabilities []string      `json:"capabilities,omitempty"`
 	Nonce        string        `json:"nonce,omitempty"`
+	PowBits      int           `json:"pow_bits,omitempty"`
+	PowNonce     uint64        `json:"pow_nonce,omitempty"`
 	Timestamp    int64         `json:"timestamp,omitempty"`
 	PubKey       string        `json:"pubkey,omitempty"`
 	HWID         string        `json:"hwid,omitempty"`
@@ -2353,12 +2389,14 @@ func runConnectedLoop(ctx context.Context, conn *websocket.Conn, hostDomain stri
 	avHash := ns.localAvHash
 	ns.mu.RUnlock()
 
+	powCounter := solvePoWChallenge(ch.Nonce, kp.PubHex(), ch.PowBits)
 	_ = conn.SetWriteDeadline(time.Now().Add(5 * time.Second))
 	if err := conn.WriteJSON(WireMsg{
 		Type:         "AUTH",
 		ProtoVersion: ProtocolVersion,
 		Capabilities: []string{"3d_glb", "voice_pcm", "props", "transfers"},
 		Nonce:        ch.Nonce,
+		PowNonce:     powCounter,
 		Timestamp:    ch.Timestamp,
 		PubKey:       kp.PubHex(),
 		HWID:         computeLocalHWID(kp.PubHex()),
@@ -5083,7 +5121,7 @@ func main() {
 					switch {
 					case txt == "/help":
 						ns.addChat("[HELP]: /help, /whois, /near, /inspect, /stack, /align, /recap, /glitch, /copyprop, /pasteprop, /pin, /pins, /tppin, /unpin, /delpin, /renamepin, /quiet, /theme, /sky, /ignore, /unignore, /exportradius, /importworld, /stamp, /prune, /reloadlua, /wave, /nod, /dance, /sit, /horror, /unglitch, /blockhash, /unblockhash, /pubkey, /copykey, /uploadavatar, /openavatars, /clear, /chatlog, /range, /portals, /clearmyprops, /labelprop, /exportworld, /nick, /say, /w, /me, /outfit, /connect")
-						ns.addChat("[ADMIN]: /setspawn, /setenv, /setmotd, /setplacement, /horrormode, /addportal, /delportal, /clearportals, /setradio, /clearradio, /banfeed, /federatedbans, /blockhash, /unblockhash, /backupprops, /backups, /restoreprops, /maxplayers, /admins, /whois, /addadmin, /unban, /kick, /ban, /clearprops")
+						ns.addChat("[ADMIN]: /setspawn, /setenv, /setmotd, /setplacement, /horrormode, /addportal, /delportal, /clearportals, /setradio, /clearradio, /banfeed, /federatedbans, /blockhash, /unblockhash, /backupprops, /backups, /restoreprops, /powbits, /maxplayers, /admins, /whois, /addadmin, /unban, /kick, /ban, /clearprops")
 					case txt == "/inspect":
 						lookRay := rl.NewRay(cam.Position, rl.Vector3Normalize(rl.Vector3Subtract(cam.Target, cam.Position)))
 						bestD := float32(8.0)

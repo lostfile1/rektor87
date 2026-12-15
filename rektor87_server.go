@@ -49,6 +49,32 @@ const (
 	OutboundQueueSize      = 128
 )
 
+
+func checkPoWTarget(nonce, pubHex string, counter uint64, bits int) bool {
+	if bits <= 0 {
+		return true
+	}
+	if bits > 28 {
+		bits = 28
+	}
+	msg := fmt.Sprintf("rektor87-pow:%s:%s:%d", strings.TrimSpace(nonce), strings.ToLower(strings.TrimSpace(pubHex)), counter)
+	sum := sha256.Sum256([]byte(msg))
+	fullBytes := bits / 8
+	remBits := bits % 8
+	for i := 0; i < fullBytes; i++ {
+		if sum[i] != 0 {
+			return false
+		}
+	}
+	if remBits > 0 {
+		mask := byte(0xFF << (8 - remBits))
+		if (sum[fullBytes] & mask) != 0 {
+			return false
+		}
+	}
+	return true
+}
+
 func fileSHA256(data []byte) string {
 	sum := sha256.Sum256(data)
 	return hex.EncodeToString(sum[:])
@@ -104,6 +130,8 @@ type WireMsg struct {
 	ProtoVersion int           `json:"proto_version,omitempty"`
 	Capabilities []string      `json:"capabilities,omitempty"`
 	Nonce        string        `json:"nonce,omitempty"`
+	PowBits      int           `json:"pow_bits,omitempty"`
+	PowNonce     uint64        `json:"pow_nonce,omitempty"`
 	Timestamp    int64         `json:"timestamp,omitempty"`
 	PubKey       string        `json:"pubkey,omitempty"`
 	HWID         string        `json:"hwid,omitempty"`
@@ -178,6 +206,7 @@ type StatusResponse struct {
 	Domain        string `json:"domain"`
 	WorldURL      string `json:"world_url,omitempty"`
 	PlacementMode string `json:"placement_mode"`
+	PoWBits       int    `json:"pow_bits,omitempty"`
 	Online        int    `json:"online"`
 	MaxPlayers    int    `json:"max_players,omitempty"`
 	Props         int    `json:"props"`
@@ -305,6 +334,8 @@ type Rektor87Server struct {
 	worldDir          string
 	auditMu           sync.Mutex
 	serveHTTP         bool
+	powBits           atomic.Int32
+	ipHandshakeAt     map[string][]time.Time
 	placementMode     string
 	placementExplicit bool
 	trustProxy        bool
@@ -370,6 +401,7 @@ func main() {
 	adminFlag := flag.String("admin", "", "Comma-separated 64-char hex Ed25519 admin public keys")
 	logFileFlag := flag.String("log", "", "Path to log file (defaults to <dir>/rektor87.log, set 'none' to disable)")
 	verboseFlag := flag.Bool("verbose", false, "Enable verbose debug logging")
+	powBitsFlag := flag.Int("pow-bits", 12, "Proof-of-work difficulty bits required on AUTH (0 to disable, max 24)")
 	flag.Parse()
 
 	placementExplicit := false
@@ -450,6 +482,7 @@ func main() {
 		domain:            resolvedDomain,
 		worldDir:          *worldDir,
 		serveHTTP:         *serveHTTP,
+		ipHandshakeAt:     make(map[string][]time.Time),
 		placementMode:     *placement,
 		placementExplicit: placementExplicit,
 		trustProxy:        *trustProxy,
@@ -474,6 +507,13 @@ func main() {
 		announcedWorlds:   make(map[string]StatusResponse),
 	}
 	srv.verbose.Store(*verboseFlag)
+	clampedPoW := *powBitsFlag
+	if clampedPoW < 0 {
+		clampedPoW = 0
+	} else if clampedPoW > 24 {
+		clampedPoW = 24
+	}
+	srv.powBits.Store(int32(clampedPoW))
 	srv.reloadConfigFiles(true)
 
 	if *placement == "persistent" || *placement == "admin_only" {
@@ -500,8 +540,8 @@ func main() {
 	log.Printf(" | |_) |  _| | ' /  | || | | | |_) | (_) | / / ")
 	log.Printf(" |  _ <| |___| . \\  | || |_| |  _ < > _ < / /  ")
 	log.Printf(" |_| \\_\\_____|_|\\_\\ |_| \\___/|_| \\_\\___//_/   ")
-	log.Printf("rektor87 dedicated server v%d listening on %s (domain=%s, placement=%s)",
-		ProtocolVersion, *addr, resolvedDomain, *placement)
+	log.Printf("rektor87 dedicated server v%d listening on %s (domain=%s, placement=%s, pow_bits=%d)",
+		ProtocolVersion, *addr, resolvedDomain, *placement, srv.powBits.Load())
 	log.Printf("World folder : %s (log=%s, verbose=%v)", *worldDir, logPath, *verboseFlag)
 	if *serveHTTP {
 		log.Printf("World URL    : %s", joinURL)
@@ -675,10 +715,18 @@ func (s *Rektor87Server) stdinAdminLoop() {
 			log.Printf("Debug: peers=%d props=%d pending_prop_assemblies=%d prop_cache_bytes=%d admins=%d bans=%d blocked_items=%d",
 				len(s.clients), len(s.props), len(s.propAssemblies), s.propCacheDiskUsage(), len(s.adminKeys), len(s.bannedKeys), len(s.blockedItems))
 			s.mu.RUnlock()
+		case strings.HasPrefix(line, "powbits "):
+			var nb int
+			if _, err := fmt.Sscanf(strings.TrimPrefix(line, "powbits "), "%d", &nb); err == nil && nb >= 0 && nb <= 24 {
+				s.powBits.Store(int32(nb))
+				log.Printf("Updated pow_bits = %d", nb)
+			} else {
+				log.Printf("Usage: powbits <0..24>")
+			}
 		case line == "status":
 			s.mu.RLock()
-			log.Printf("Status: title=%q peers=%d props=%d placement=%s uptime=%ds",
-				s.worldTitle, len(s.clients), len(s.props), s.placementMode, int64(time.Since(s.startedAt).Seconds()))
+			log.Printf("Status: title=%q peers=%d props=%d placement=%s pow_bits=%d uptime=%ds",
+				s.worldTitle, len(s.clients), len(s.props), s.placementMode, s.powBits.Load(), int64(time.Since(s.startedAt).Seconds()))
 			s.mu.RUnlock()
 		case line == "reload":
 			s.reloadConfigFiles(true)
@@ -1323,7 +1371,7 @@ func (s *Rektor87Server) postStatusPing(client *http.Client) {
 	s.mu.RLock()
 	payload := StatusResponse{
 		ProtoVersion: ProtocolVersion, ServerName: "rektor87", Title: s.worldTitle,
-		Domain: s.domain, WorldURL: s.worldURL, PlacementMode: s.placementMode,
+		Domain: s.domain, WorldURL: s.worldURL, PlacementMode: s.placementMode, PoWBits: int(s.powBits.Load()),
 		Online: len(s.clients), Props: len(s.props), UptimeSec: int64(time.Since(s.startedAt).Seconds()),
 	}
 	s.mu.RUnlock()
@@ -1350,7 +1398,7 @@ func (s *Rektor87Server) handleStatus(w http.ResponseWriter, r *http.Request) {
 	s.mu.RLock()
 	resp := StatusResponse{
 		ProtoVersion: ProtocolVersion, ServerName: "rektor87", Title: s.worldTitle,
-		Domain: s.domain, WorldURL: s.worldURL, PlacementMode: s.placementMode,
+		Domain: s.domain, WorldURL: s.worldURL, PlacementMode: s.placementMode, PoWBits: int(s.powBits.Load()),
 		Online: len(s.clients), MaxPlayers: s.maxPlayers, Props: len(s.props), HorrorActive: s.effectiveHorrorActiveLocked(time.Now()),
 		MOTD: s.worldMOTD, RadioTitle: s.radioTitle,
 		UptimeSec: int64(time.Since(s.startedAt).Seconds()),
@@ -1411,7 +1459,7 @@ func (s *Rektor87Server) handleDirectory(w http.ResponseWriter, r *http.Request)
 	s.mu.Lock()
 	list := []StatusResponse{{
 		ProtoVersion: ProtocolVersion, ServerName: "rektor87", Title: s.worldTitle,
-		Domain: s.domain, WorldURL: s.worldURL, PlacementMode: s.placementMode,
+		Domain: s.domain, WorldURL: s.worldURL, PlacementMode: s.placementMode, PoWBits: int(s.powBits.Load()),
 		Online: len(s.clients), MaxPlayers: s.maxPlayers, Props: len(s.props), HorrorActive: s.effectiveHorrorActiveLocked(time.Now()),
 		MOTD: s.worldMOTD, RadioTitle: s.radioTitle,
 		UptimeSec:    int64(time.Since(s.startedAt).Seconds()),
@@ -2501,7 +2549,21 @@ func (s *Rektor87Server) sendError(cc *ClientConn, code, message string) {
 
 func (s *Rektor87Server) handleWS(w http.ResponseWriter, r *http.Request) {
 	ip := s.clientIP(r)
+	nowHS := time.Now()
 	s.mu.Lock()
+	var recentHS []time.Time
+	for _, t0 := range s.ipHandshakeAt[ip] {
+		if nowHS.Sub(t0) <= 10*time.Second {
+			recentHS = append(recentHS, t0)
+		}
+	}
+	if len(recentHS) >= 12 {
+		s.ipHandshakeAt[ip] = recentHS
+		s.mu.Unlock()
+		http.Error(w, "handshake rate limit exceeded", http.StatusTooManyRequests)
+		return
+	}
+	s.ipHandshakeAt[ip] = append(recentHS, nowHS)
 	if s.ipConns[ip] >= 16 {
 		s.mu.Unlock()
 		http.Error(w, "too many connections from IP", http.StatusTooManyRequests)
@@ -2531,12 +2593,13 @@ func (s *Rektor87Server) handleWS(w http.ResponseWriter, r *http.Request) {
 	nonce := hex.EncodeToString(nonceBytes)
 	ts := time.Now().Unix()
 
+	curPoW := int(s.powBits.Load())
 	_ = conn.SetWriteDeadline(time.Now().Add(WriteWait))
-	if err := conn.WriteJSON(WireMsg{Type: "CHALLENGE", ProtoVersion: ProtocolVersion, Nonce: nonce, Timestamp: ts}); err != nil {
+	if err := conn.WriteJSON(WireMsg{Type: "CHALLENGE", ProtoVersion: ProtocolVersion, Nonce: nonce, Timestamp: ts, PowBits: curPoW}); err != nil {
 		return
 	}
 
-	_ = conn.SetReadDeadline(time.Now().Add(10 * time.Second))
+	_ = conn.SetReadDeadline(time.Now().Add(12 * time.Second))
 	var auth WireMsg
 	if err := conn.ReadJSON(&auth); err != nil || auth.Type != "AUTH" {
 		return
@@ -2545,9 +2608,17 @@ func (s *Rektor87Server) handleWS(w http.ResponseWriter, r *http.Request) {
 		_ = conn.WriteJSON(WireMsg{Type: "ERROR", ProtoVersion: ProtocolVersion, Code: "ERR_PROTO_MISMATCH", Message: "unsupported proto_version"})
 		return
 	}
+	if !isValidHex64(strings.TrimSpace(auth.PubKey)) {
+		_ = conn.WriteJSON(WireMsg{Type: "ERROR", Code: "ERR_AUTH_FAILED", Message: "invalid Ed25519 pubkey"})
+		return
+	}
 	reqHost := r.Host
 	if h, _, splitErr := net.SplitHostPort(reqHost); splitErr == nil && h != "" {
 		reqHost = h
+	}
+	if curPoW > 0 && !checkPoWTarget(nonce, auth.PubKey, auth.PowNonce, curPoW) {
+		_ = conn.WriteJSON(WireMsg{Type: "ERROR", Code: "ERR_POW_FAILED", Message: "proof-of-work target not met"})
+		return
 	}
 	if !verifyChallengeWithCandidates(auth.PubKey, nonce, ts, []string{s.domain, reqHost, "127.0.0.1", "localhost"}, auth.Signature) {
 		_ = conn.WriteJSON(WireMsg{Type: "ERROR", Code: "ERR_AUTH_FAILED", Message: "invalid Ed25519 challenge signature"})
@@ -3078,6 +3149,7 @@ func (s *Rektor87Server) handleWS(w http.ResponseWriter, r *http.Request) {
 				strings.HasPrefix(txt, "/unban ") || txt == "/unban" ||
 				strings.HasPrefix(txt, "/addadmin ") || txt == "/addadmin" ||
 				strings.HasPrefix(txt, "/addbuilder ") || strings.HasPrefix(txt, "/delbuilder ") || txt == "/builders" ||
+				txt == "/powbits" || strings.HasPrefix(txt, "/powbits ") ||
 				txt == "/maxplayers" || strings.HasPrefix(txt, "/maxplayers ") ||
 				txt == "/setmotd" || strings.HasPrefix(txt, "/setmotd ") ||
 				txt == "/setplacement" || strings.HasPrefix(txt, "/setplacement ") ||
@@ -3364,6 +3436,19 @@ func (s *Rektor87Server) handleAdminCommand(cc *ClientConn, cmd string) {
 			s.broadcast("", WireMsg{Type: "WELCOME", ProtoVersion: ProtocolVersion, Channel: pmArg}, false)
 			cc.enqueueJSON(WireMsg{Type: "CHAT", Nick: "REKTOR87", Channel: "whisper", Text: "Updated placement_mode = " + pmArg, Timestamp: time.Now().Unix()}, false)
 		}
+	case cmd == "/powbits" || strings.HasPrefix(cmd, "/powbits "):
+		arg := strings.TrimSpace(strings.TrimPrefix(cmd, "/powbits"))
+		if arg == "" {
+			cc.enqueueJSON(WireMsg{Type: "CHAT", Nick: "REKTOR87", Channel: "whisper", Text: fmt.Sprintf("Current PoW difficulty: %d bits (0..24). Usage: /powbits <n>", s.powBits.Load()), Timestamp: time.Now().Unix()}, false)
+			return
+		}
+		var nb int
+		if _, err := fmt.Sscanf(arg, "%d", &nb); err != nil || nb < 0 || nb > 24 {
+			s.sendError(cc, "ERR_POWBITS", "expected integer 0..24")
+			return
+		}
+		s.powBits.Store(int32(nb))
+		cc.enqueueJSON(WireMsg{Type: "CHAT", Nick: "REKTOR87", Channel: "whisper", Text: fmt.Sprintf("Updated PoW difficulty to %d bits.", nb), Timestamp: time.Now().Unix()}, false)
 	case cmd == "/maxplayers" || strings.HasPrefix(cmd, "/maxplayers "):
 		arg := strings.TrimSpace(strings.TrimPrefix(cmd, "/maxplayers"))
 		if arg == "" {
