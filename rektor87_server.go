@@ -21,6 +21,7 @@ import (
 	"mime"
 	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"os/signal"
 	"path"
@@ -347,7 +348,8 @@ type Rektor87Server struct {
 	placementExplicit bool
 	trustProxy        bool
 	verbose           atomic.Bool
-	announceURL       string
+	announceURLs      []string
+	announceOK        map[string]bool // last result per directory, to log only changes
 	worldURL          string
 	startedAt         time.Time
 
@@ -404,7 +406,7 @@ func main() {
 	serveHTTP := flag.Bool("http", true, "Serve world files, /status.json, and /directory.json on the dedicated server")
 	placement := flag.String("placement", "ephemeral", "Prop placement mode: forbid | ephemeral | admin_only | verified_only | persistent")
 	trustProxy := flag.Bool("trust-proxy", false, "Trust X-Real-IP / X-Forwarded-For headers from a local proxy")
-	announceFlag := flag.String("announce", "", "Optional directory HTTP(S) URL to POST status pings every 60s")
+	announceFlag := flag.String("announce", "", "List this world in one or more directories: comma-separated http(s) URLs of rektor87 servers, pinged every 60s")
 	adminFlag := flag.String("admin", "", "Comma-separated 64-char hex Ed25519 admin public keys")
 	logFileFlag := flag.String("log", "", "Path to log file (defaults to <dir>/rektor87.log, set 'none' to disable)")
 	verboseFlag := flag.Bool("verbose", false, "Enable verbose debug logging")
@@ -479,9 +481,9 @@ func main() {
 		joinURL = fmt.Sprintf("http://%s/world.toml", resolvedDomain)
 	}
 
-	announceTarget := strings.TrimSpace(*announceFlag)
-	if announceTarget != "" && !strings.HasPrefix(announceTarget, "http://") && !strings.HasPrefix(announceTarget, "https://") {
-		log.Fatalf("invalid -announce URL %q", announceTarget)
+	announceTargets, err := parseAnnounceTargets(*announceFlag)
+	if err != nil {
+		log.Fatal(err)
 	}
 
 	srv := &Rektor87Server{
@@ -493,7 +495,8 @@ func main() {
 		placementMode:     *placement,
 		placementExplicit: placementExplicit,
 		trustProxy:        *trustProxy,
-		announceURL:       announceTarget,
+		announceURLs:      announceTargets,
+		announceOK:        make(map[string]bool),
 		worldURL:          joinURL,
 		startedAt:         time.Now(),
 		worldTitle:        "Rektor87 Dedicated World",
@@ -563,8 +566,11 @@ func main() {
 		log.Printf("World URL    : %s", joinURL)
 		log.Printf("Status URL   : http://%s:%s/status.json", resolvedDomain, port)
 	}
-	if announceTarget != "" {
-		log.Printf("Announcing   : %s (every 60s)", announceTarget)
+	if len(announceTargets) > 0 {
+		log.Printf("Announcing   : %s (every 60s) as %s", strings.Join(announceTargets, ", "), joinURL)
+		if ip := net.ParseIP(resolvedDomain); resolvedDomain == "localhost" || (ip != nil && (ip.IsLoopback() || ip.IsUnspecified() || ip.IsPrivate())) {
+			log.Printf("WARNING: this world announces itself as %q, which other players can't reach. Pass -domain <public hostname or IP>.", resolvedDomain)
+		}
 		go srv.announceLoop(bgCtx)
 	}
 
@@ -1383,30 +1389,113 @@ func (s *Rektor87Server) announceLoop(ctx context.Context) {
 	}
 }
 
+// parseAnnounceTargets turns the -announce value into directory endpoints. A bare
+// server address ("http://dir.example:7777") means that server's /directory.json.
+func parseAnnounceTargets(raw string) ([]string, error) {
+	var out []string
+	seen := make(map[string]bool)
+	for _, part := range strings.Split(raw, ",") {
+		part = strings.TrimSpace(part)
+		if part == "" {
+			continue
+		}
+		u, err := url.Parse(part)
+		if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
+			return nil, fmt.Errorf("invalid -announce URL %q (expected http://host:port or https://host)", part)
+		}
+		if u.Path == "" || u.Path == "/" {
+			u.Path = "/directory.json"
+		}
+		if target := u.String(); !seen[target] {
+			seen[target] = true
+			out = append(out, target)
+		}
+	}
+	if len(out) > 8 {
+		return nil, fmt.Errorf("-announce accepts at most 8 directories")
+	}
+	return out, nil
+}
+
 func (s *Rektor87Server) postStatusPing(client *http.Client) {
-	if s.announceURL == "" {
+	if len(s.announceURLs) == 0 {
 		return
 	}
 	s.mu.RLock()
 	payload := StatusResponse{
 		ProtoVersion: ProtocolVersion, ServerName: "rektor87", Title: s.worldTitle,
 		Domain: s.domain, WorldURL: s.worldURL, PlacementMode: s.placementMode, PoWBits: int(s.powBits.Load()),
-		Online: len(s.clients), Props: len(s.props), UptimeSec: int64(time.Since(s.startedAt).Seconds()),
+		Online: len(s.clients), MaxPlayers: s.maxPlayers, Props: len(s.props),
+		MOTD: s.worldMOTD, RadioTitle: s.radioTitle,
+		UptimeSec: int64(time.Since(s.startedAt).Seconds()),
 	}
 	s.mu.RUnlock()
 	body, err := json.Marshal(payload)
 	if err != nil {
 		return
 	}
-	req, err := http.NewRequest(http.MethodPost, s.announceURL, bytes.NewReader(body))
-	if err != nil {
-		return
+	for _, target := range s.announceURLs {
+		problem := ""
+		req, err := http.NewRequest(http.MethodPost, target, bytes.NewReader(body))
+		if err != nil {
+			continue
+		}
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("User-Agent", fmt.Sprintf("rektor87/%d", ProtocolVersion))
+		if resp, err := client.Do(req); err != nil {
+			problem = err.Error()
+		} else {
+			if resp.StatusCode >= 300 {
+				msg, _ := io.ReadAll(io.LimitReader(resp.Body, 200))
+				problem = fmt.Sprintf("%s: %s", resp.Status, strings.TrimSpace(string(msg)))
+			}
+			_ = resp.Body.Close()
+		}
+		// Only log when the result changes, so a dead directory doesn't fill the log.
+		s.mu.Lock()
+		was, known := s.announceOK[target]
+		s.announceOK[target] = problem == ""
+		s.mu.Unlock()
+		if problem != "" && (!known || was) {
+			log.Printf("Directory %s did not list this world: %s", target, problem)
+		} else if problem == "" && (!known || !was) {
+			log.Printf("Listed in directory %s", target)
+		}
 	}
-	req.Header.Set("Content-Type", "application/json")
-	req.Header.Set("User-Agent", fmt.Sprintf("rektor87/%d", ProtocolVersion))
-	if resp, err := client.Do(req); err == nil {
-		_ = resp.Body.Close()
+}
+
+// announcerOwnsWorld reports whether a directory ping really comes from the world it
+// advertises: the host in world_url must resolve to the address the ping came from.
+// Without this anyone could fill the public list with fake or hijacked entries.
+func announcerOwnsWorld(ctx context.Context, worldURL, remoteIP string) bool {
+	u, err := url.Parse(worldURL)
+	if err != nil || u.Hostname() == "" {
+		return false
 	}
+	remote := net.ParseIP(remoteIP)
+	if remote == nil {
+		return false
+	}
+	var addrs []net.IP
+	if ip := net.ParseIP(u.Hostname()); ip != nil {
+		addrs = []net.IP{ip}
+	} else {
+		ctx, cancel := context.WithTimeout(ctx, 3*time.Second)
+		defer cancel()
+		found, err := net.DefaultResolver.LookupIPAddr(ctx, u.Hostname())
+		if err != nil {
+			return false
+		}
+		for _, a := range found {
+			addrs = append(addrs, a.IP)
+		}
+	}
+	for _, ip := range addrs {
+		if ip.Equal(remote) || (ip.IsLoopback() && remote.IsLoopback()) {
+			return true
+		}
+	}
+	return false
 }
 
 func (s *Rektor87Server) handleStatus(w http.ResponseWriter, r *http.Request) {
@@ -1451,6 +1540,14 @@ func (s *Rektor87Server) handleDirectory(w http.ResponseWriter, r *http.Request)
 			ping.Title = "Untitled World"
 		}
 		wURL = sanitizeControlChars(wURL, 256)
+		if !announcerOwnsWorld(r.Context(), wURL, s.clientIP(r)) {
+			http.Error(w, "world_url does not point at the address this request came from", http.StatusForbidden)
+			return
+		}
+		if ping.ProtoVersion != ProtocolVersion {
+			http.Error(w, "unsupported protocol version", http.StatusBadRequest)
+			return
+		}
 		ping.WorldURL = wURL
 		ping.Domain = sanitizeControlChars(ping.Domain, 64)
 		ping.PlacementMode = sanitizeControlChars(ping.PlacementMode, 24)
@@ -1471,10 +1568,25 @@ func (s *Rektor87Server) handleDirectory(w http.ResponseWriter, r *http.Request)
 		ping.LastSeenUnix = time.Now().Unix()
 
 		s.mu.Lock()
-		if len(s.announcedWorlds) < 256 || s.announcedWorlds[wURL].WorldURL != "" {
+		_, relisting := s.announcedWorlds[wURL]
+		sameHost := 0
+		if pu, err := url.Parse(wURL); err == nil {
+			for other := range s.announcedWorlds {
+				if ou, err := url.Parse(other); err == nil && strings.EqualFold(ou.Hostname(), pu.Hostname()) {
+					sameHost++
+				}
+			}
+		}
+		// One machine may list a handful of worlds (different ports), not the whole table.
+		accepted := relisting || (len(s.announcedWorlds) < 256 && sameHost < 8)
+		if accepted {
 			s.announcedWorlds[wURL] = ping
 		}
 		s.mu.Unlock()
+		if !accepted {
+			http.Error(w, "directory is full", http.StatusServiceUnavailable)
+			return
+		}
 		w.WriteHeader(http.StatusAccepted)
 		_, _ = w.Write([]byte(`{"ok":true}`))
 		return
@@ -1504,6 +1616,14 @@ func (s *Rektor87Server) handleDirectory(w http.ResponseWriter, r *http.Request)
 		}
 	}
 	s.mu.Unlock()
+	// Busiest worlds first, then by name, so the list is stable between refreshes.
+	sort.SliceStable(list[1:], func(i, j int) bool {
+		a, b := list[1+i], list[1+j]
+		if a.Online != b.Online {
+			return a.Online > b.Online
+		}
+		return strings.ToLower(a.Title) < strings.ToLower(b.Title)
+	})
 	_ = json.NewEncoder(w).Encode(DirectoryResponse{Worlds: list})
 }
 

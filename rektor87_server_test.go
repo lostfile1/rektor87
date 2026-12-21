@@ -377,3 +377,75 @@ func TestChallengeDomains(t *testing.T) {
 		t.Errorf("unpinned server must keep accepting the Host header: %v", d)
 	}
 }
+
+func TestParseAnnounceTargets(t *testing.T) {
+	got, err := parseAnnounceTargets(" http://dir.example:7777 , https://d2.example/custom.json,http://dir.example:7777/ ")
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := []string{"http://dir.example:7777/directory.json", "https://d2.example/custom.json"}
+	if fmt.Sprint(got) != fmt.Sprint(want) {
+		t.Errorf("targets = %v, want %v", got, want)
+	}
+	if _, err := parseAnnounceTargets("ftp://x"); err == nil {
+		t.Error("ftp:// accepted")
+	}
+	if got, _ := parseAnnounceTargets(""); len(got) != 0 {
+		t.Errorf("empty flag gave %v", got)
+	}
+}
+
+func TestDirectoryListsOnlyRealAnnouncers(t *testing.T) {
+	dir, dirTS := newTestServer(t, "ephemeral")
+	world, _ := newTestServer(t, "persistent")
+
+	// A world on this machine announces itself to the directory.
+	world.worldTitle, world.worldURL = "Announced World", "http://127.0.0.1:7999/world.toml"
+	world.announceURLs, world.announceOK = []string{dirTS.URL + "/directory.json"}, make(map[string]bool)
+	world.postStatusPing(http.DefaultClient)
+	if !world.announceOK[world.announceURLs[0]] {
+		t.Fatal("directory rejected a genuine announcement")
+	}
+
+	// Someone else's address can't be listed from here.
+	post := func(body string) int {
+		resp, err := http.Post(dirTS.URL+"/directory.json", "application/json", strings.NewReader(body))
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp.Body.Close()
+		return resp.StatusCode
+	}
+	fake := fmt.Sprintf(`{"proto_version":%d,"title":"Fake","world_url":"http://203.0.113.7:7777/world.toml","online":999}`, ProtocolVersion)
+	if code := post(fake); code != http.StatusForbidden {
+		t.Errorf("spoofed announcement = %d, want 403", code)
+	}
+
+	// One machine can't take over the whole list.
+	for port := 8000; port < 8020; port++ {
+		post(fmt.Sprintf(`{"proto_version":%d,"title":"w","world_url":"http://127.0.0.1:%d/world.toml"}`, ProtocolVersion, port))
+	}
+
+	resp, err := http.Get(dirTS.URL + "/directory.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	var dr DirectoryResponse
+	if err := json.NewDecoder(resp.Body).Decode(&dr); err != nil {
+		t.Fatal(err)
+	}
+	titles := map[string]bool{}
+	for _, w := range dr.Worlds {
+		titles[w.Title] = true
+	}
+	if !titles["Announced World"] || titles["Fake"] {
+		t.Errorf("directory contents wrong: %v", titles)
+	}
+	if len(dr.Worlds) != 1+8 { // the directory's own world + the per-host cap
+		t.Errorf("directory lists %d worlds, want 9", len(dr.Worlds))
+	}
+	if dr.Worlds[0].Title != dir.worldTitle {
+		t.Errorf("first entry should be the directory's own world, got %q", dr.Worlds[0].Title)
+	}
+}

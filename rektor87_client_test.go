@@ -3,6 +3,10 @@ package main
 // Run with:  CGO_ENABLED=1 go test rektor87_client.go rektor87_client_test.go
 
 import (
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"strings"
 	"testing"
 	"time"
 
@@ -80,5 +84,59 @@ func TestLuaSandbox(t *testing.T) {
 	tick(small)
 	if small.hudBanner != "ababab" {
 		t.Errorf("string.rep broke: %q", small.hudBanner)
+	}
+}
+
+func TestGatherDirectory(t *testing.T) {
+	serve := func(routes map[string]string) string {
+		ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			body, ok := routes[r.URL.Path]
+			if !ok {
+				http.NotFound(w, r)
+				return
+			}
+			fmt.Fprint(w, body)
+		}))
+		t.Cleanup(ts.Close)
+		return strings.TrimPrefix(ts.URL, "http://")
+	}
+
+	// A world from the seed list that answers its own status check.
+	seedWorld := serve(map[string]string{"/status.json": `{"title":"Seed World","online":3,"max_players":16,"placement_mode":"persistent"}`})
+	// A live directory reporting two worlds (one of them malformed), plus a duplicate of the seed world.
+	directory := serve(map[string]string{"/directory.json": `{"worlds":[
+		{"title":"Busy World","world_url":"http://busy.example:7777/world.toml","online":9},
+		{"title":"Quiet World","world_url":"quiet.example:7777","online":1},
+		{"title":"Bad","world_url":"http://evil.example/../../x y"},
+		{"title":"Dup","world_url":"` + seedWorld + `","online":3}]}`})
+	// The server we're connected to has no directory of its own.
+	current := serve(map[string]string{})
+	// The public list names one directory and one world.
+	list := serve(map[string]string{"/list.json": `{"directories":["` + directory + `"],"worlds":[{"title":"Seed World","world_url":"` + seedWorld + `"}]}`})
+
+	got := gatherDirectory(current, nil, "http://"+list+"/list.json", []string{"127.0.0.1:1|My Dead Server", "quiet.example:7777|Fav"})
+
+	var rows []string
+	for _, w := range got {
+		rows = append(rows, directoryRowText(w))
+	}
+	want := []string{
+		"* Quiet World  (quiet.example:7777)  -  1 online",
+		"Busy World  (busy.example:7777)  -  9 online",
+		"Dup  (" + seedWorld + ")  -  3 online",
+		"* My Dead Server  (127.0.0.1:1)  -  offline",
+	}
+	if strings.Join(rows, "\n") != strings.Join(want, "\n") {
+		t.Errorf("directory rows:\n%s\nwant:\n%s", strings.Join(rows, "\n"), strings.Join(want, "\n"))
+	}
+
+	// With the list switched off and no directories, only bookmarks remain.
+	got = gatherDirectory(current, nil, resolveWorldListURL("off"), []string{seedWorld})
+	if len(got) != 1 || directoryRowText(got[0]) != "* Seed World  ("+seedWorld+")  -  3/16 online  -  persistent" {
+		t.Errorf("bookmark-only directory = %+v", got)
+	}
+
+	if resolveWorldListURL("") != defaultWorldListURL || resolveWorldListURL("ftp://x") != "" || resolveWorldListURL("https://x/y.json") != "https://x/y.json" {
+		t.Error("resolveWorldListURL mapping is wrong")
 	}
 }
