@@ -1,0 +1,13 @@
+# Built binaries
+/rektor87-server
+/rektor87-npc
+/rektor87-client
+*.exe
+
+# Local runtime data
+/rektor87_world/
+/npc.json
+/props/
+*.log
+*.log.1
+*.tmp

@@ -1,65 +1,126 @@
 # rektor87
 
-A lightweight, self-contained 3D virtual world platform written in Go—featuring Ed25519 keypair identity, client-side `.glb` avatars and props, 35m spatial voice chat, portal warping across servers, Lua world scripting, and headless `llama.cpp`-driven NPC bots.
+A small, self-hosted 3D virtual world written in Go. One server binary, one desktop client, one optional NPC bot — no accounts, no CDN, no reverse proxy.
 
-No Nginx reverse proxy, external asset CDN, or central account server is required: a single static `rektor87-server` binary serves `world.toml`, `environment.glb`, `world.lua`, `/status.json`, `/directory.json`, and the WebSocket relay on one port (`:7777` by default).
+- **Identity** is an Ed25519 keypair generated on first run; there is no central account server.
+- **Avatars and props** are `.glb` files shared peer-to-peer through the server, addressed by SHA-256.
+- **Worlds** are a folder: `world.toml`, `environment.glb`, `world.lua`. The server serves that folder and the WebSocket relay on one port (`:7777` by default).
+- **Extras:** 35 m spatial voice chat, portals between servers, sandboxed Lua world scripts, and NPC bots that can be driven by a local `llama.cpp` server.
 
-## Files
+## What's in the repo
 
-* `rektor87_client.go` — Raylib 3D desktop client (Linux, FreeBSD, OpenBSD, macOS, Windows)
-* `rektor87_server.go` — Standalone single-port HTTP + WebSocket world server
-* `rektor87_npc.go` — Headless AI/patrol NPC bot with optional `llama.cpp` (`llama-server`) integration and prop trading
-* `build.sh` — POSIX build and `go vet` verification script
+| File | What it is |
+| --- | --- |
+| `rektor87_server.go` | World server: HTTP + WebSocket on a single port. Pure Go. |
+| `rektor87_client.go` | Raylib desktop client (Linux, FreeBSD, OpenBSD, macOS, Windows). Needs cgo. |
+| `rektor87_npc.go` | Headless NPC bot (patrol / wander / fly / free-roam, optional `llama.cpp` chat). Pure Go. |
+| `rektor87_*_test.go` | Tests for the server and the client's Lua sandbox. |
+| `build.sh` | Builds, vets and tests all three. |
 
-## Quick Start
+Each program is a standalone `package main` file, so Go commands name the file explicitly (`go build rektor87_server.go`). `build.sh` does that for you.
 
-1. Make sure Go (1.22+) and a C compiler + Raylib system dependencies (`mesa`/`libGL`, `libX11`, `alsa-lib`/`sndio`) are installed.
-2. Run the build script:
+## Quick start
 
-   ```sh
-   chmod +x build.sh
-   ./build.sh
-   ```
-3. Start a local dedicated server:
+**You need:** Go 1.23+. The client also needs a C compiler and the Raylib system libraries. On Debian/Ubuntu:
 
-   ```sh
-   ./rektor87-server -addr 127.0.0.1:7777 -placement persistent
-   ```
-4. Launch the 3D client:
+```sh
+sudo apt install build-essential libgl1-mesa-dev libegl1-mesa-dev libgbm-dev libdrm-dev \
+  libx11-dev libxrandr-dev libxinerama-dev libxcursor-dev libxi-dev \
+  libwayland-dev libxkbcommon-dev libasound2-dev
+```
 
-   ```sh
-   ./rektor87-client -server 127.0.0.1:7777 -nick whitepaperkat
-   ```
-5. *(Optional)* Start an NPC bot:
+The server and NPC bot need none of that — `./build.sh server` works on a bare VPS.
 
-   ```sh
-   ./rektor87-npc -config npc.json
-   ```
+```sh
+./build.sh                                   # or: ./build.sh server | npc | client | test
 
-## Controls & Keybinds
+./rektor87-server -addr 127.0.0.1:7777 -placement persistent
+./rektor87-client -server 127.0.0.1:7777 -nick yourname
+./rektor87-npc -config npc.json              # optional
+```
 
-* **`WASD` + Mouse** — Move and look (`Shift` sprint, `Space` jump, `F` toggle walk/fly)
-* **`[C]` / `[R]` / `[H]`** — Toggle 3rd-person camera (mouse wheel zooms) / Return to spawn / Toggle waypoints & pins
-* **`[I]`** — Open local `.glb` inventory (`[U]` upload, `[O]` open folder, `[R]` key-signed transfer, `[L]` creator resale lock, `[F]` duplicate, `[X]` copy SHA-256)
-* **`[G]` + `[P]`** — Toggle Build Mode and place props (`[Q/E]` yaw, `[Z/X]` pitch/roll, `[N]` align to surface normal, `[K]` flush-snap to prop, `[B]` grid snap, `[+/-]` scale, `[0]` level tilt)
-* **`[X]` / `[Y]`** — Undo / Redo prop placement or movement
-* **`[E]`** — Interact with props or offer a key-signed item transfer to a player
-* **`[T]` or `/`** — Open chat & commands
-* **`[V]` / `[M]` / `[U]`** — Hold Push-to-Talk (35m spatial voice) / Mute voice / Mute world radio
-* **`[Tab]` / `[F1]` / `[F2]` / `[F3]` / `[F5]` / `[F12]`** — Server directory & bookmarks / Controls help / Client settings / Online peers / Hot-reload `.glb` models / Screenshot
+The **first player to connect becomes admin** (saved to `world.toml`; bots are skipped). On a public server, pin the admin instead: `-admin <your 64-char public key>`.
 
-## Chat & Builder Commands
+## Controls
 
-* **Navigation & Pins:** `/connect <host:port>`, `/fav [add|del]`, `/pin <name>`, `/pins`, `/tppin <name>`, `/renamepin <old> <new>`, `/delpin <name>`
-* **Building & Blueprints:** `/exportradius [m]`, `/exportworld`, `/importworld <file.toml>`, `/stamp <file.toml>`, `/copyprop`, `/pasteprop`, `/stack`, `/align`, `/labelprop <text>`, `/inspect`, `/clearmyprops`
-* **Prop Tags & Beacons:** Label props with `[SPIN]` or `[BOB]` for client-side idle motion, or prefix labels with `BEACON:` / `SIGNAL:` for expanding pulse rings and proximity audio pings.
-* **Social & Customization:** `/nick <name>`, `/tag <status|clear>`, `/outfit [save <slot>|<slot>]`, `/theme`, `/sky`, `/me <action>`, `/wave`, `/nod`, `/dance`, `/sit`, `/w <peer> <msg>`, `/say <msg>`, `/near`, `/whois`, `/ignore`, `/quiet`, `/recap`, `/horror`, `/glitch`
+| Keys | Action |
+| --- | --- |
+| `WASD` + mouse | Move and look (`Shift` sprint, `Space` jump, `F` walk/fly) |
+| `C` / `R` / `H` | Third-person camera (wheel zooms) / return to spawn / toggle waypoints and pins |
+| `T` or `/` | Chat and commands |
+| `E` | Interact with a prop, or offer a signed item transfer to a player |
+| `I` | Inventory of local `.glb` files — `U` upload, `O` open folder, `R` signed transfer, `L` creator resale lock, `F` duplicate, `X` copy SHA-256 |
+| `G` then `P` | Build mode, place prop — `Q/E` yaw, `Z/X` pitch/roll, `N` align to surface, `K` snap to prop, `B` grid snap, `+/-` scale, `0` level |
+| `X` / `Y` | Undo / redo prop placement |
+| `V` / `M` / `U` | Push-to-talk / mute voice / mute world radio |
+| `Tab` | Server directory and bookmarks |
+| `F1` `F2` `F3` `F5` `F12` | Help / settings / online players / hot-reload models / screenshot |
 
-## Server & NPC Features
+## Chat commands
 
-* **Standalone Server (`rektor87-server`):** Single-port HTTP + WebSocket relay with multi-host Ed25519 challenge verification for seamless cross-port portal warping, persistent prop backups & rollback diffs (`/backupprops`, `/backups`, `/restoreprops`), rotating `audit.log`, federated ban feeds, and `/horrormode` midnight schedules (`00:00–03:00`).
-* **NPC Bots (`rektor87-npc`):** Supports `stationary`, `wander`, `fly`, and `player` free-roam modes, waypoint patrols, `lore_lines` rumor pools, proximity greetings/linger/departure reactions, prop trading (`give <name>`), and `llama.cpp` (`/v1/chat/completions`) action generation.
+- **Getting around:** `/connect <host:port>`, `/fav [add|del]`, `/pin <name>`, `/pins`, `/tppin <name>`, `/renamepin <old> <new>`, `/delpin <name>`, `/portals`
+- **Building:** `/exportradius [m]`, `/exportworld`, `/importworld <file.toml>`, `/stamp <file.toml>`, `/copyprop`, `/pasteprop`, `/stack`, `/align`, `/labelprop <text>`, `/inspect`, `/clearmyprops`, `/giveprop <prop> <player>`
+- **Prop labels with behaviour:** `[SPIN]` or `[BOB]` for idle motion; a `BEACON:` or `SIGNAL:` prefix adds pulse rings and a proximity ping.
+- **Social:** `/nick`, `/tag <status|clear>`, `/outfit [save <slot>|<slot>]`, `/theme`, `/sky`, `/me <action>`, `/wave`, `/nod`, `/dance`, `/sit`, `/w <player> <msg>`, `/say <msg>`, `/near`, `/whois`, `/ignore`, `/quiet`, `/recap`, `/horror`, `/glitch`
+
+## Running a server
+
+```
+-addr         listen address (default 0.0.0.0:7777)
+-dir          world folder (default ./rektor87_world, created on first run)
+-domain       public hostname/IP players connect to; set it on public servers (see Security notes)
+-placement    forbid | ephemeral | admin_only | verified_only | persistent
+-admin        comma-separated admin public keys
+-pow-bits     login proof-of-work difficulty, 0–24 (default 12)
+-trust-proxy  trust X-Real-IP / X-Forwarded-For (only behind your own proxy)
+-announce     directory URL to announce this world to every 60 s
+-log          log file path, or "none"
+```
+
+**Placement modes**
+
+| Mode | Who can place props | Kept after restart |
+| --- | --- | --- |
+| `forbid` | nobody | — |
+| `ephemeral` | anyone; props vanish when their owner leaves | no |
+| `admin_only` | admins | yes |
+| `verified_only` | admins and keys listed in `builders.txt` | yes |
+| `persistent` | anyone | yes |
+
+**Admin commands** (in chat, admins only): `/setspawn`, `/setenv <file.glb>`, `/setmotd`, `/setplacement`, `/maxplayers`, `/powbits`, `/addportal`, `/delportal`, `/clearportals`, `/setradio <url> [title]`, `/clearradio`, `/kick`, `/ban`, `/unban`, `/bans`, `/blockhash`, `/unblockhash`, `/blockedhashes`, `/addadmin`, `/admins`, `/addbuilder`, `/delbuilder`, `/builders`, `/banfeed`, `/federatedbans`, `/backupprops`, `/backups`, `/restoreprops <file>`, `/clearprops`, `/horrormode`, `/whois <player>`, `/reload`. Type `help` in the server console for the console equivalents.
+
+**The world folder**
+
+| File | Purpose | Served over HTTP |
+| --- | --- | --- |
+| `world.toml`, `environment.glb`, `world.lua` | The world itself | yes |
+| other `.glb`, images, audio | Extra assets you add | yes |
+| `world_props.json`, `backups/` | Saved props and rollback snapshots | no |
+| `bans.txt`, `banned_ips.txt`, `banned_hwids.txt`, `blocked_items.txt`, `builders.txt` | Moderation lists (edited live, reloaded automatically) | no |
+| `rektor87.log`, `audit.log`, `prop_cache/` | Logs and cached uploads | no |
+
+Only world assets (`.toml`, `.glb`, `.gltf`, `.bin`, `.lua`, common image and audio types) are served; everything else in the folder stays private. `/status.json` and `/directory.json` are always available.
+
+Other server features: federated ban feeds, automatic prop backups, an idle timeout, rotating announcements, and an optional midnight "horror mode" window (00:00–03:00) — all set under `[rules]` in `world.toml`.
+
+## NPC bots
+
+`./rektor87-npc -init-config npc.json` writes a starter config. Modes are `stationary`, `wander`, `fly` and `player` (free roam); bots can patrol waypoints, greet nearby players, hand out props from a `props/` folder (`give <name>`), and answer chat through a local `llama-server` (`-llama http://127.0.0.1:8080`). Set `owner_pubkey` in the config to control a bot in-world by chatting `come`, `follow`, `stay`, `wander`, `fly` near it.
+
+## Security notes
+
+- `world.lua` is downloaded from whichever server you join and runs in a sandbox: no file, OS or package access, and a time limit per call.
+- The server rebuilds every relayed message from a fixed set of fields, strips control characters from chat, and rate-limits chat, state, voice and asset traffic.
+- Logins are signed challenges bound to the host name the player dialled, so one server can't replay a visitor's login against another. This only protects your server if it knows its own name: **on a public server always pass `-domain <hostname or IP players connect to>`**. Without it the server accepts any name (fine for LAN and local testing).
+
+## Development
+
+```sh
+./build.sh test                                                   # vet + tests for everything
+go test -race rektor87_server.go rektor87_server_test.go          # server only
+CGO_ENABLED=1 go test rektor87_client.go rektor87_client_test.go  # Lua sandbox
+```
 
 ## License
 
-MIT License — see `LICENSE`.
+MIT — see [LICENSE.md](LICENSE.md).
