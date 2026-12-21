@@ -183,9 +183,15 @@ type testPeer struct {
 // dialPeer performs the CHALLENGE/AUTH handshake. upper sends the key in upper case.
 func dialPeer(t *testing.T, ts *httptest.Server, nick string, upper bool) *testPeer {
 	t.Helper()
+	return dialPeerAt(t, ts.URL, nick, upper)
+}
+
+// dialPeerAt logs in at a full base URL, e.g. ts.URL+"/arena".
+func dialPeerAt(t *testing.T, baseURL, nick string, upper bool) *testPeer {
+	t.Helper()
 	pubKey, priv, _ := ed25519.GenerateKey(rand.Reader)
 	pubHex := hex.EncodeToString(pubKey)
-	conn, _, err := websocket.DefaultDialer.Dial("ws"+strings.TrimPrefix(ts.URL, "http"), nil)
+	conn, _, err := websocket.DefaultDialer.Dial("ws"+strings.TrimPrefix(baseURL, "http"), nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -422,7 +428,7 @@ func TestDirectoryListsOnlyRealAnnouncers(t *testing.T) {
 	}
 
 	// One machine can't take over the whole list.
-	for port := 8000; port < 8020; port++ {
+	for port := 8000; port < 8050; port++ {
 		post(fmt.Sprintf(`{"proto_version":%d,"title":"w","world_url":"http://127.0.0.1:%d/world.toml"}`, ProtocolVersion, port))
 	}
 
@@ -442,10 +448,123 @@ func TestDirectoryListsOnlyRealAnnouncers(t *testing.T) {
 	if !titles["Announced World"] || titles["Fake"] {
 		t.Errorf("directory contents wrong: %v", titles)
 	}
-	if len(dr.Worlds) != 1+8 { // the directory's own world + the per-host cap
-		t.Errorf("directory lists %d worlds, want 9", len(dr.Worlds))
+	if want := 1 + maxAnnouncedPerHost; len(dr.Worlds) != want { // the directory's own world + the per-host cap
+		t.Errorf("directory lists %d worlds, want %d", len(dr.Worlds), want)
 	}
 	if dr.Worlds[0].Title != dir.worldTitle {
 		t.Errorf("first entry should be the directory's own world, got %q", dr.Worlds[0].Title)
+	}
+}
+
+func TestMultiWorldHosting(t *testing.T) {
+	root := t.TempDir()
+	worlds := filepath.Join(root, "worlds")
+	for _, name := range []string{"arena", "shop", "Bad Name", ".hidden"} {
+		if err := os.MkdirAll(filepath.Join(worlds, name), 0755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	names, err := discoverWorldFolders(worlds)
+	if err != nil || fmt.Sprint(names) != "[arena shop]" {
+		t.Fatalf("discovered %v (%v), want [arena shop]", names, err)
+	}
+
+	admin := strings.Repeat("a", 64)
+	opts := worldOptions{domain: "127.0.0.1", serveHTTP: true, placement: "ephemeral", placementExplicit: true,
+		cliAdmins: map[string]bool{admin: true}}
+	mainDir := filepath.Join(root, "main")
+	if err := ensureWorldDir(mainDir, "127.0.0.1:0", "127.0.0.1", "ephemeral"); err != nil {
+		t.Fatal(err)
+	}
+	mainWorld := newWorld(opts, "", mainDir, "http://127.0.0.1:7777/world.toml", nil)
+	subs := map[string]*Rektor87Server{}
+	all := []*Rektor87Server{mainWorld}
+	for _, name := range names {
+		dir := filepath.Join(worlds, name)
+		if err := ensureWorldDir(dir, "127.0.0.1:0", "127.0.0.1", "ephemeral"); err != nil {
+			t.Fatal(err)
+		}
+		sub := newWorld(worldOptions{domain: "127.0.0.1", serveHTTP: true, placement: "ephemeral", placementExplicit: true, cliAdmins: map[string]bool{}},
+			name, dir, "http://127.0.0.1:7777/"+name+"/world.toml", mainWorld)
+		sub.worldTitle = name
+		subs[name] = sub
+		all = append(all, sub)
+	}
+	for _, w := range all {
+		for _, o := range all {
+			if o != w {
+				w.siblings = append(w.siblings, o)
+			}
+		}
+	}
+	ts := httptest.NewServer(&worldRouter{main: mainWorld, worlds: subs})
+	t.Cleanup(func() {
+		for _, w := range all {
+			w.shutdown()
+		}
+		ts.Close()
+	})
+
+	// The main world's admins administer every sub-world; nobody else is handed admin there.
+	if !subs["arena"].adminKeys[admin] {
+		t.Error("sub-world did not inherit the main world's admin")
+	}
+	if !subs["arena"].firstAdminClaimed {
+		t.Error("a sub-world must never give admin to its first visitor")
+	}
+
+	get := func(p string) (int, string) {
+		client := &http.Client{CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
+		resp, err := client.Get(ts.URL + p)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer resp.Body.Close()
+		b, _ := io.ReadAll(resp.Body)
+		return resp.StatusCode, string(b)
+	}
+	if code, body := get("/arena/status.json"); code != 200 || !strings.Contains(body, `"title":"arena"`) || !strings.Contains(body, "/arena/world.toml") {
+		t.Errorf("GET /arena/status.json = %d %s", code, body)
+	}
+	if code, body := get("/status.json"); code != 200 || strings.Contains(body, `"title":"arena"`) {
+		t.Errorf("main status wrong: %d %s", code, body)
+	}
+	for _, p := range []string{"/arena/world.toml", "/shop/environment.glb", "/world.toml"} {
+		if code, _ := get(p); code != 200 {
+			t.Errorf("GET %s = %d, want 200", p, code)
+		}
+	}
+	if code, _ := get("/arena"); code != http.StatusMovedPermanently {
+		t.Errorf("GET /arena = %d, want a redirect to /arena/", code)
+	}
+	if code, _ := get("/arena/rektor87.log"); code != 404 {
+		t.Errorf("sub-world log is public (%d)", code)
+	}
+
+	// Every world's directory lists all worlds hosted here.
+	_, body := get("/shop/directory.json")
+	var dr DirectoryResponse
+	if json.Unmarshal([]byte(body), &dr) != nil || len(dr.Worlds) != 3 || dr.Worlds[0].Title != "shop" {
+		t.Errorf("shop directory = %s", body)
+	}
+
+	// Players in different worlds are separate; players in the same world meet.
+	inMain := dialPeer(t, ts, "mainer", false)
+	arena1 := dialPeerAt(t, ts.URL+"/arena", "a1", false)
+	arena2 := dialPeerAt(t, ts.URL+"/arena/", "a2", false)
+	arena1.send(WireMsg{Type: "CHAT", Channel: "global", Text: "arena only"})
+	if m := arena2.waitFor("CHAT"); m.Text != "arena only" {
+		t.Errorf("arena chat not delivered: %+v", m)
+	}
+	time.Sleep(300 * time.Millisecond)
+	inMain.send(WireMsg{Type: "CHAT", Channel: "global", Text: "x"}) // nobody else is in main
+	mainWorld.mu.RLock()
+	nMain := len(mainWorld.clients)
+	mainWorld.mu.RUnlock()
+	subs["arena"].mu.RLock()
+	nArena := len(subs["arena"].clients)
+	subs["arena"].mu.RUnlock()
+	if nMain != 1 || nArena != 2 {
+		t.Errorf("players: main=%d arena=%d, want 1 and 2", nMain, nArena)
 	}
 }

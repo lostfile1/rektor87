@@ -2087,6 +2087,8 @@ const (
 
 var directoryHTTPClient = &http.Client{Timeout: 4 * time.Second}
 
+// normalizeServerAddr reduces anything a player might type or a server might send
+// to "host:port" or, for a world on a multi-world server, "host:port/world".
 func normalizeServerAddr(raw string) string {
 	s := strings.TrimSpace(raw)
 	s = strings.TrimPrefix(s, "rektor87://")
@@ -2096,10 +2098,40 @@ func normalizeServerAddr(raw string) string {
 	s = strings.TrimPrefix(s, "wss://")
 	s = strings.TrimSuffix(s, "/world.toml")
 	s = strings.TrimRight(s, "/")
-	if s != "" && !strings.Contains(s, ":") {
-		s += ":7777"
+	host, world, _ := strings.Cut(s, "/")
+	if host == "" {
+		return ""
 	}
-	return s
+	if !strings.Contains(host, ":") {
+		host += ":7777"
+	}
+	if world = strings.ToLower(world); isWorldPathName(world) {
+		return host + "/" + world
+	}
+	return host
+}
+
+// isWorldPathName matches the sub-world names a server accepts (a-z, 0-9, '-', '_').
+func isWorldPathName(name string) bool {
+	if name == "" || len(name) > 32 {
+		return false
+	}
+	for i := 0; i < len(name); i++ {
+		c := name[i]
+		if !((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || ((c == '-' || c == '_') && i > 0)) {
+			return false
+		}
+	}
+	return true
+}
+
+// serverHostOnly is the bare host of a normalized address: what login signatures are bound to.
+func serverHostOnly(addr string) string {
+	hostPort, _, _ := strings.Cut(addr, "/")
+	if h, _, err := net.SplitHostPort(hostPort); err == nil && h != "" {
+		return h
+	}
+	return hostPort
 }
 
 func fetchJSONLimited(rawURL string, limit int64, v any) bool {
@@ -2149,7 +2181,7 @@ func cleanDirectoryEntry(w DirectoryEntry) (DirectoryEntry, bool) {
 	if addr == "" {
 		addr = normalizeServerAddr(w.Domain)
 	}
-	if addr == "" || len(addr) > 120 || strings.ContainsAny(addr, " \t\r\n/\\@?#") {
+	if addr == "" || len(addr) > 120 || strings.ContainsAny(addr, " \t\r\n\\@?#") {
 		return w, false
 	}
 	w.WorldURL = addr
@@ -3636,10 +3668,7 @@ func main() {
 		if addrStr == "" {
 			addrStr = "127.0.0.1:7777"
 		}
-		hostOnly := addrStr
-		if h, _, err := net.SplitHostPort(addrStr); err == nil && h != "" {
-			hostOnly = h
-		}
+		hostOnly := serverHostOnly(addrStr)
 		m, envPath, err := fetchManifestAndEnv("http://"+addrStr, cacheDir)
 		if err != nil {
 			log.Printf("Using fallback local plaza (%v)", err)
@@ -7322,7 +7351,7 @@ func main() {
 			mx, my := (sw-mw)/2, (sh-mh)/2
 			drawGlassPanel(mx, my, mw, mh, hudAccent, 248)
 			drawUITextShadow("REKTOR87 SERVER DIRECTORY & DIRECT CONNECT", mx+24, my+18, 19, rl.SkyBlue)
-			drawUIText("Direct address (host:port) or select from directory/bookmarks below:", mx+24, my+50, 15, rl.LightGray)
+			drawUIText("Address (host:port or host:port/world), or pick a world below:", mx+24, my+50, 15, rl.LightGray)
 			drawGlassPanel(mx+24, my+76, mw-48, 36, rl.Lime, 240)
 			drawUIText(serverInput+"_", mx+36, my+85, 18, rl.Lime)
 			dirMu.RLock()
