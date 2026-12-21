@@ -121,9 +121,9 @@ func TestGatherDirectory(t *testing.T) {
 		rows = append(rows, directoryRowText(w))
 	}
 	want := []string{
-		"* Quiet World  (quiet.example:7777)  -  1 online",
-		"Busy World  (busy.example:7777)  -  9 online",
-		"Dup  (" + seedWorld + ")  -  3 online",
+		"* Quiet World  (quiet.example:7777)  -  1",
+		"Busy World  (busy.example:7777)  -  9",
+		"Dup  (" + seedWorld + ")  -  3",
 		"* My Dead Server  (127.0.0.1:1)  -  offline",
 	}
 	if strings.Join(rows, "\n") != strings.Join(want, "\n") {
@@ -132,7 +132,7 @@ func TestGatherDirectory(t *testing.T) {
 
 	// With the list switched off and no directories, only bookmarks remain.
 	got = gatherDirectory(current, nil, resolveWorldListURL("off"), []string{seedWorld})
-	if len(got) != 1 || directoryRowText(got[0]) != "* Seed World  ("+seedWorld+")  -  3/16 online  -  persistent" {
+	if len(got) != 1 || directoryRowText(got[0]) != "* Seed World  ("+seedWorld+")  -  3 / 16  -  open" {
 		t.Errorf("bookmark-only directory = %+v", got)
 	}
 
