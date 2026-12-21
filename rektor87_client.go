@@ -2615,13 +2615,21 @@ func fetchManifestAndEnv(httpBase, cacheDir string) (*WorldManifest, string, err
 		scriptName = "world.lua"
 	}
 	scriptClean := strings.TrimLeft(filepath.ToSlash(filepath.Clean("/"+scriptName)), "/")
+	// The script is cached next to the environment (same hash). Worlds that share an
+	// environment file must not inherit each other's script, so a world without one
+	// clears the cached copy instead of leaving the last world's behind.
+	scriptPath := filepath.Join(cacheDir, h+".lua")
+	gotScript := false
 	if sResp, sErr := fastHTTPClient.Get(base + "/" + scriptClean); sErr == nil {
 		if sResp.StatusCode == http.StatusOK {
 			if sb, rErr := io.ReadAll(io.LimitReader(sResp.Body, 256*1024)); rErr == nil && len(sb) > 0 {
-				_ = os.WriteFile(filepath.Join(cacheDir, h+".lua"), sb, 0644)
+				gotScript = os.WriteFile(scriptPath, sb, 0644) == nil
 			}
 		}
 		_ = sResp.Body.Close()
+	}
+	if !gotScript {
+		_ = os.Remove(scriptPath)
 	}
 	logStage("environment_ready", tEnv)
 	logStage("fetchManifestAndEnv_total", t0)

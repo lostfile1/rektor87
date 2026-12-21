@@ -125,7 +125,9 @@ mkdir -p worlds/arena worlds/shop
 - Admins of the main world are admins in every world. Only the main world gives admin to its first visitor.
 - All worlds show up in the `Tab` world list automatically, and each one announces itself when `-announce` is set.
 - Link worlds with portals: stand where the portal should be and type `/addportal arena` (or `/addportal main`).
-- The server console controls the main world; use in-game admin commands for the others.
+- `-placement` is only the starting building mode for new worlds; after that each sub-world follows its own `world.toml`, so one can be open while another is admins-only.
+- In the server console, `worlds` lists every hosted world and `world <name>` (or `world main`) switches which one the console commands apply to.
+- Opening `http://host:7777/` in a browser shows the world's status page with links to the other worlds.
 
 ## Public world list
 
