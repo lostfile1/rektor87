@@ -49,7 +49,6 @@ const (
 	OutboundQueueSize      = 128
 )
 
-
 func checkPoWTarget(nonce, pubHex string, counter uint64, bits int) bool {
 	if bits <= 0 {
 		return true
@@ -344,17 +343,17 @@ type Rektor87Server struct {
 	worldURL          string
 	startedAt         time.Time
 
-	mu                  sync.RWMutex
-	worldTitle          string
-	worldMOTD           string
-	worldSpawn          []float32
-	worldPortals        []WorldPortal
-	radioURL            string
-	radioTitle          string
-	adminKeys           map[string]bool
-	builderKeys         map[string]bool
-	buildersModTime     time.Time
-	announcements       []struct {
+	mu              sync.RWMutex
+	worldTitle      string
+	worldMOTD       string
+	worldSpawn      []float32
+	worldPortals    []WorldPortal
+	radioURL        string
+	radioTitle      string
+	adminKeys       map[string]bool
+	builderKeys     map[string]bool
+	buildersModTime time.Time
+	announcements   []struct {
 		Text        string
 		IntervalMin int
 	}
@@ -794,7 +793,6 @@ func (s *Rektor87Server) stdinAdminLoop() {
 		}
 	}
 }
-
 
 func isWitchingHour(t time.Time) bool {
 	h := t.Hour()

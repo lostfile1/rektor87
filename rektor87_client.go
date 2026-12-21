@@ -164,7 +164,6 @@ func lerpAngleDeg(a, b, t float32) float32 {
 	return a + diff*t
 }
 
-
 // --- Built-in Ed25519 Identity & Asset Licensing ---
 
 type Keypair struct {
@@ -278,7 +277,6 @@ func (kp *Keypair) MintAssetLicense(assetHash, ownerPub string, transferable boo
 	lic.Signature = base64.StdEncoding.EncodeToString(ed25519.Sign(kp.PrivKey, lic.canonicalBytes()))
 	return lic, nil
 }
-
 
 func solvePoWChallenge(nonce, pubHex string, bits int) uint64 {
 	if bits <= 0 {
@@ -405,17 +403,17 @@ type OutfitPreset struct {
 }
 
 type ClientSettings struct {
-	Nick         string                  `toml:"nick"`
-	AvatarHash   string                  `toml:"avatar_hash"`
-	AvatarScale  float32                 `toml:"avatar_scale"`
-	LastServer   string                  `toml:"last_server"`
-	FOV          float32                 `toml:"fov"`
-	MouseSens    float32                 `toml:"mouse_sens"`
-	VoiceVolume  float32                 `toml:"voice_volume"`
-	AmbientVol   float32                 `toml:"ambient_volume"`
-	ShowRadar    bool                    `toml:"show_radar"`
-	ShowTags     bool                    `toml:"show_tags"`
-	ShowCross    bool                    `toml:"show_crosshair"`
+	Nick          string                  `toml:"nick"`
+	AvatarHash    string                  `toml:"avatar_hash"`
+	AvatarScale   float32                 `toml:"avatar_scale"`
+	LastServer    string                  `toml:"last_server"`
+	FOV           float32                 `toml:"fov"`
+	MouseSens     float32                 `toml:"mouse_sens"`
+	VoiceVolume   float32                 `toml:"voice_volume"`
+	AmbientVol    float32                 `toml:"ambient_volume"`
+	ShowRadar     bool                    `toml:"show_radar"`
+	ShowTags      bool                    `toml:"show_tags"`
+	ShowCross     bool                    `toml:"show_crosshair"`
 	EnableFog     bool                    `toml:"enable_fog"`
 	ShowWaypoint  bool                    `toml:"show_waypoint"`
 	PropCollision bool                    `toml:"prop_collision"`
@@ -430,7 +428,7 @@ type ClientSettings struct {
 	IgnoredPeers  map[string]bool         `toml:"ignored_peers"`
 	Bookmarks     []string                `toml:"bookmarks"`
 	WaypointPins  []string                `toml:"waypoint_pins"`
-	Outfits      map[string]OutfitPreset `toml:"outfits"`
+	Outfits       map[string]OutfitPreset `toml:"outfits"`
 }
 
 func sanitizeThemeName(raw string) string {
@@ -1432,7 +1430,6 @@ func drawModelEuler(m rl.Model, pos rl.Vector3, yawDeg, pitchDeg, rollDeg, scale
 	m.Transform = orig
 }
 
-
 func reloadInventoryModels(inv []InventoryItem, cacheDir string, models map[string]rl.Model, anims map[string]*ModelAnimSet, metrics map[string]ModelMetrics, fogShader rl.Shader, enableFog bool) {
 	for _, it := range inv {
 		if oldM, ok := models[it.Hash]; ok {
@@ -1615,24 +1612,23 @@ func getClipboardSafe() string {
 
 // --- Ambient Radio, Networking & Transfers ---
 
-
 // --- Procedural Spatial & UI Sound Effects (WAV Synth) ---
 
 type SFXBank struct {
-	ready        bool
-	stepSound    rl.Sound
-	jumpSnd      rl.Sound
-	placeSound   rl.Sound
-	interactSnd  rl.Sound
-	tradeSound   rl.Sound
-	stackSound   rl.Sound
-	beaconSound  rl.Sound
-	portalSound  rl.Sound
-	horrorSting  rl.Sound
-	glitchSnd    rl.Sound
-	keyClick     rl.Sound
-	equipSnd     rl.Sound
-	errorSnd     rl.Sound
+	ready       bool
+	stepSound   rl.Sound
+	jumpSnd     rl.Sound
+	placeSound  rl.Sound
+	interactSnd rl.Sound
+	tradeSound  rl.Sound
+	stackSound  rl.Sound
+	beaconSound rl.Sound
+	portalSound rl.Sound
+	horrorSting rl.Sound
+	glitchSnd   rl.Sound
+	keyClick    rl.Sound
+	equipSnd    rl.Sound
+	errorSnd    rl.Sound
 }
 
 func buildProceduralWAV(sampleRate int, durationSec float64, gen func(t, normT float64) float64) []byte {
@@ -1729,7 +1725,7 @@ func newSFXBank() *SFXBank {
 	}))
 	bank.glitchSnd = loadSynthWAVSound(buildProceduralWAV(sr, 0.55, func(t, nt float64) float64 {
 		env := math.Pow(1.0-nt, 1.1)
-		bit := math.Sin(2*math.Pi*(220.0+900.0*math.Mod(t*19.0, 1.0))*t)
+		bit := math.Sin(2 * math.Pi * (220.0 + 900.0*math.Mod(t*19.0, 1.0)) * t)
 		return env * 0.34 * bit
 	}))
 	bank.jumpSnd = loadSynthWAVSound(buildProceduralWAV(sr, 0.14, func(t, nt float64) float64 {
@@ -1828,49 +1824,49 @@ func (a *AmbientRadioPlayer) Start(streamURL string, vol float32) bool {
 }
 
 type NetState struct {
-	mu               sync.RWMutex
-	conn             *websocket.Conn
-	writeMu          sync.Mutex
-	connected        bool
-	serverHost       string
-	liveSpawn        []float32
-	livePortals      []WorldPortal
-	portalsUpdated   bool
-	worldReloaded    bool
-	liveRadioURL     string
-	liveRadioTitle   string
-	radioUpdated     bool
+	mu                 sync.RWMutex
+	conn               *websocket.Conn
+	writeMu            sync.Mutex
+	connected          bool
+	serverHost         string
+	liveSpawn          []float32
+	livePortals        []WorldPortal
+	portalsUpdated     bool
+	worldReloaded      bool
+	liveRadioURL       string
+	liveRadioTitle     string
+	radioUpdated       bool
 	serverHorrorActive bool
 	horrorUpdated      bool
-	luaChatEvents    [][2]string
-	luaInteractEvs   [][2]string
-	peers            map[string]*RemotePeer
-	props            map[string]*WorldProp
-	requested        map[string]bool
-	assemblies       map[string]*AssetAssembler
-	readyModels      []string
-	invDirty         bool
-	chatLog          []ChatEntry
-	nick             string
-	muted            bool
-	blockedPeers     map[string]bool
-	localPub         string
-	localPos         rl.Vector3
-	localYaw         float32
-	localAvHash      string
-	localAssets      map[string][]byte
-	cacheDir         string
-	itemsDir         string
-	avatarsDir       string
-	maxAssetB        int
-	voiceQueue       [][]float32
-	relayCancel      context.CancelFunc
-	outgoingXfers    map[string]*OutgoingTransfer
-	incomingXfers    []*IncomingTransfer
-	pendingRecvFiles map[string]*PendingIncomingFile
-	lastrttMs        int64
-	lastPingSentAt   time.Time
-	mentionAlert     bool
+	luaChatEvents      [][2]string
+	luaInteractEvs     [][2]string
+	peers              map[string]*RemotePeer
+	props              map[string]*WorldProp
+	requested          map[string]bool
+	assemblies         map[string]*AssetAssembler
+	readyModels        []string
+	invDirty           bool
+	chatLog            []ChatEntry
+	nick               string
+	muted              bool
+	blockedPeers       map[string]bool
+	localPub           string
+	localPos           rl.Vector3
+	localYaw           float32
+	localAvHash        string
+	localAssets        map[string][]byte
+	cacheDir           string
+	itemsDir           string
+	avatarsDir         string
+	maxAssetB          int
+	voiceQueue         [][]float32
+	relayCancel        context.CancelFunc
+	outgoingXfers      map[string]*OutgoingTransfer
+	incomingXfers      []*IncomingTransfer
+	pendingRecvFiles   map[string]*PendingIncomingFile
+	lastrttMs          int64
+	lastPingSentAt     time.Time
+	mentionAlert       bool
 }
 
 func (n *NetState) sendJSON(v any) {
@@ -2038,7 +2034,6 @@ func handleTransferWhisper(ns *NetState, msg WireMsg) {
 		}
 	}
 }
-
 
 type DirectoryEntry struct {
 	ProtoVersion  int    `json:"proto_version"`
@@ -2908,7 +2903,6 @@ func formatPeerTag(nick, pubKey string) string {
 	return fmt.Sprintf("%s#%s", cleanNick, shortPub)
 }
 
-
 func rescanAllInventories(avatarsDir, itemsDir, cacheDir, pubHex string, localAssets map[string][]byte, models map[string]rl.Model) ([]InventoryItem, []InventoryItem) {
 	av := scanInventoryFolder(avatarsDir, "avatar", cacheDir, pubHex, 24*1024*1024, localAssets)
 	pr := scanInventoryFolder(itemsDir, "prop", cacheDir, pubHex, 20*1024*1024, localAssets)
@@ -2967,7 +2961,6 @@ func scanInventoryFolder(folder, kind, cacheDir, localPubKey string, maxBytes in
 	return out
 }
 
-
 func safeSpawnPosition(worldModel rl.Model, requested rl.Vector3) rl.Vector3 {
 	const eyeHeight = float32(1.65)
 	probeOrigin := rl.NewVector3(requested.X, requested.Y+6.0, requested.Z)
@@ -2987,7 +2980,6 @@ func safeSpawnPosition(worldModel rl.Model, requested rl.Vector3) rl.Vector3 {
 	}
 	return requested
 }
-
 
 func resolveFlyMovement(cam *rl.Camera3D, headAnchor *rl.Vector3, dt float32, mouseSens float32, thirdPerson bool, thirdPersonDist float32) {
 	const (
@@ -3232,7 +3224,6 @@ func clampFloat32(v, minV, maxV float32) float32 {
 	}
 	return v
 }
-
 
 func chosenPathExists(p string) bool {
 	if p == "" {

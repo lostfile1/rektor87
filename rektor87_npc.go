@@ -74,16 +74,17 @@ type NPCWireMsg struct {
 
 // AgentAction is read as one JSON object per line from stdin (e.g. from llama.cpp bridge).
 // Supported action types:
-//   {"type":"say","text":"...","channel":"global|proximity"}
-//   {"type":"whisper","target":"<nick|pubkey>","text":"..."}
-//   {"type":"move_to","x":0,"y":2,"z":5}
-//   {"type":"move_rel","dx":1,"dy":0,"dz":-1}
-//   {"type":"look_at","x":0,"y":2,"z":0}
-//   {"type":"follow","target":"<nick|pubkey>"}
-//   {"type":"set_mode","mode":"stationary|wander"}
-//   {"type":"set_home","x":0,"y":2,"z":8,"radius":6}
-//   {"type":"set_avatar","path":"/path/to/avatar.glb"}
-//   {"type":"set_anim","clip":0}
+//
+//	{"type":"say","text":"...","channel":"global|proximity"}
+//	{"type":"whisper","target":"<nick|pubkey>","text":"..."}
+//	{"type":"move_to","x":0,"y":2,"z":5}
+//	{"type":"move_rel","dx":1,"dy":0,"dz":-1}
+//	{"type":"look_at","x":0,"y":2,"z":0}
+//	{"type":"follow","target":"<nick|pubkey>"}
+//	{"type":"set_mode","mode":"stationary|wander"}
+//	{"type":"set_home","x":0,"y":2,"z":8,"radius":6}
+//	{"type":"set_avatar","path":"/path/to/avatar.glb"}
+//	{"type":"set_anim","clip":0}
 type NPCAssetLicense struct {
 	AssetHash    string `json:"asset_hash"`
 	CreatorPub   string `json:"creator_pub"`
@@ -177,7 +178,6 @@ func (kp *NPCKeypair) signTransfer(assetHash, targetPub string) string {
 	return base64.StdEncoding.EncodeToString(ed25519.Sign(kp.PrivKey, []byte(msg)))
 }
 
-
 func solveNPCPoW(nonce, pubHex string, bits int) uint64 {
 	if bits <= 0 {
 		return 0
@@ -260,17 +260,17 @@ type LoadedProp struct {
 }
 
 type NPCBot struct {
-	mu           sync.Mutex
-	conn         *websocket.Conn
-	writeMu      sync.Mutex
-	configPath   string
-	baseCfg      NPCConfig
-	nick         string
-	persona      string
-	ownerPubKey  string
-	mode         string // "stationary", "wander", "fly", or "player"
-	homePos      [3]float32
-	wanderRadius float32
+	mu                sync.Mutex
+	conn              *websocket.Conn
+	writeMu           sync.Mutex
+	configPath        string
+	baseCfg           NPCConfig
+	nick              string
+	persona           string
+	ownerPubKey       string
+	mode              string // "stationary", "wander", "fly", or "player"
+	homePos           [3]float32
+	wanderRadius      float32
 	flyHeight         float32
 	nextWanderAt      time.Time
 	desiredYaw        float32
@@ -285,18 +285,18 @@ type NPCBot struct {
 	nextGlitchBurstAt time.Time
 	nextGlitchChatAt  time.Time
 	glitchAnchor      [3]float32
-	avatarHash   string
-	avatarBytes  []byte
-	avatarScale  float32
-	pos          [3]float32
-	targetPos    [3]float32
-	hasTarget    bool
-	yaw          float32
-	animClip     int
-	peers        map[string]PeerInfo
-	propsByName  map[string]LoadedProp
-	assetsByHash map[string][]byte
-	kp            *NPCKeypair
+	avatarHash        string
+	avatarBytes       []byte
+	avatarScale       float32
+	pos               [3]float32
+	targetPos         [3]float32
+	hasTarget         bool
+	yaw               float32
+	animClip          int
+	peers             map[string]PeerInfo
+	propsByName       map[string]LoadedProp
+	assetsByHash      map[string][]byte
+	kp                *NPCKeypair
 	waypoints         [][3]float32
 	waypointLines     []string
 	waypointIdx       int
@@ -813,7 +813,7 @@ func (b *NPCBot) handleChatCommand(senderPub, senderNick, channel, text string) 
 		if len(names) == 0 {
 			b.replyChat(channel, senderPub, "No props in stock right now.")
 		} else {
-			b.replyChat(channel, senderPub, "Available props: " + strings.Join(names, ", ") + " (say: give <name>)")
+			b.replyChat(channel, senderPub, "Available props: "+strings.Join(names, ", ")+" (say: give <name>)")
 		}
 		return true
 	}
@@ -1032,7 +1032,6 @@ func (b *NPCBot) applyAction(act AgentAction) {
 	}
 }
 
-
 type LlamaChatMessage struct {
 	Role    string `json:"role"`
 	Content string `json:"content"`
@@ -1142,7 +1141,7 @@ func queryLlamaAction(client *http.Client, endpoint, model, persona string, hist
 		Model:       model,
 		Temperature: 0.5,
 		MaxTokens:   140,
-		Messages: append(append([]LlamaChatMessage{{Role: "system", Content: sysPrompt}}, history...), LlamaChatMessage{Role: "user", Content: prompt}),
+		Messages:    append(append([]LlamaChatMessage{{Role: "system", Content: sysPrompt}}, history...), LlamaChatMessage{Role: "user", Content: prompt}),
 	}
 	b, err := json.Marshal(reqBody)
 	if err != nil {
@@ -1180,7 +1179,6 @@ func queryLlamaAction(client *http.Client, endpoint, model, persona string, hist
 	return act, nil
 }
 
-
 type NPCScheduleSlot struct {
 	StartHour int    `json:"start_hour"`
 	EndHour   int    `json:"end_hour"`
@@ -1190,32 +1188,32 @@ type NPCScheduleSlot struct {
 }
 
 type NPCConfig struct {
-	Server       string          `json:"server"`
-	Nick         string          `json:"nick"`
-	Profile      string          `json:"profile"`
-	OwnerPubKey  string          `json:"owner_pubkey,omitempty"`
-	Mode         string          `json:"mode"`
-	Avatar       string          `json:"avatar"`
-	Scale        float64         `json:"scale"`
-	X            float64         `json:"x"`
-	Y            float64         `json:"y"`
-	Z            float64         `json:"z"`
-	Yaw          float64         `json:"yaw"`
-	Radius       float64         `json:"radius"`
-	FlyHeight    float64         `json:"fly_height,omitempty"`
-	Speed        float64         `json:"speed"`
-	Llama        string          `json:"llama"`
-	LlamaModel   string          `json:"llama_model"`
-	Persona      string          `json:"persona"`
-	AllowNPCChat bool            `json:"allow_npc_chat"`
-	Greeting      string          `json:"greeting,omitempty"`
-	NightGlitch     bool            `json:"night_glitch,omitempty"`
-	NightGlitchChat bool            `json:"night_glitch_chat,omitempty"`
-	NightGlitchTZ string          `json:"night_glitch_tz,omitempty"`
-	LlamaTimeoutSec   int             `json:"llama_timeout_sec,omitempty"`
-	ProximityGreeting string          `json:"proximity_greeting,omitempty"`
-	MaxPropsPerPlayer int             `json:"max_props_per_player,omitempty"`
-	Waypoints         [][]float64     `json:"waypoints,omitempty"`
+	Server            string                 `json:"server"`
+	Nick              string                 `json:"nick"`
+	Profile           string                 `json:"profile"`
+	OwnerPubKey       string                 `json:"owner_pubkey,omitempty"`
+	Mode              string                 `json:"mode"`
+	Avatar            string                 `json:"avatar"`
+	Scale             float64                `json:"scale"`
+	X                 float64                `json:"x"`
+	Y                 float64                `json:"y"`
+	Z                 float64                `json:"z"`
+	Yaw               float64                `json:"yaw"`
+	Radius            float64                `json:"radius"`
+	FlyHeight         float64                `json:"fly_height,omitempty"`
+	Speed             float64                `json:"speed"`
+	Llama             string                 `json:"llama"`
+	LlamaModel        string                 `json:"llama_model"`
+	Persona           string                 `json:"persona"`
+	AllowNPCChat      bool                   `json:"allow_npc_chat"`
+	Greeting          string                 `json:"greeting,omitempty"`
+	NightGlitch       bool                   `json:"night_glitch,omitempty"`
+	NightGlitchChat   bool                   `json:"night_glitch_chat,omitempty"`
+	NightGlitchTZ     string                 `json:"night_glitch_tz,omitempty"`
+	LlamaTimeoutSec   int                    `json:"llama_timeout_sec,omitempty"`
+	ProximityGreeting string                 `json:"proximity_greeting,omitempty"`
+	MaxPropsPerPlayer int                    `json:"max_props_per_player,omitempty"`
+	Waypoints         [][]float64            `json:"waypoints,omitempty"`
 	WaypointLines     []string               `json:"waypoint_lines,omitempty"`
 	WaypointDwellSec  int                    `json:"waypoint_dwell_sec,omitempty"`
 	PropReactLines    []string               `json:"prop_react_lines,omitempty"`
@@ -1232,28 +1230,28 @@ type NPCConfig struct {
 
 func defaultNPCConfig() NPCConfig {
 	return NPCConfig{
-		Server:       "127.0.0.1:7777",
-		Nick:         "[NPC] GuideBot",
-		Profile:      "npc1",
-		OwnerPubKey:  "",
-		Mode:         "stationary",
-		Avatar:       "",
-		Scale:        1.0,
-		X:            0.0,
-		Y:            1.65,
-		Z:            8.0,
-		Yaw:          0.0,
-		Radius:       6.0,
-		FlyHeight:    6.0,
-		Speed:        3.5,
-		Llama:        "http://127.0.0.1:8080",
-		LlamaModel:   "local",
-		Persona:      "You are a helpful retro-futuristic plaza guide in rektor87.",
-		AllowNPCChat: false,
-		Greeting:      "",
-		NightGlitch:     false,
-		NightGlitchChat: true,
-		NightGlitchTZ: "",
+		Server:            "127.0.0.1:7777",
+		Nick:              "[NPC] GuideBot",
+		Profile:           "npc1",
+		OwnerPubKey:       "",
+		Mode:              "stationary",
+		Avatar:            "",
+		Scale:             1.0,
+		X:                 0.0,
+		Y:                 1.65,
+		Z:                 8.0,
+		Yaw:               0.0,
+		Radius:            6.0,
+		FlyHeight:         6.0,
+		Speed:             3.5,
+		Llama:             "http://127.0.0.1:8080",
+		LlamaModel:        "local",
+		Persona:           "You are a helpful retro-futuristic plaza guide in rektor87.",
+		AllowNPCChat:      false,
+		Greeting:          "",
+		NightGlitch:       false,
+		NightGlitchChat:   true,
+		NightGlitchTZ:     "",
 		LlamaTimeoutSec:   25,
 		ProximityGreeting: "",
 		MaxPropsPerPlayer: 0,
