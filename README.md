@@ -15,6 +15,7 @@ A small, self-hosted 3D virtual world written in Go. One server binary, one desk
 | `rektor87_client.go` | Raylib desktop client (Linux, FreeBSD, OpenBSD, macOS, Windows). Needs cgo. |
 | `rektor87_npc.go` | Headless NPC bot (patrol / wander / fly / free-roam, optional `llama.cpp` chat). Pure Go. |
 | `rektor87_*_test.go` | Tests for the server and the client's Lua sandbox. |
+| `directory.json` | The public world list the client reads. |
 | `build.sh` | Builds, vets and tests all three. |
 
 Each program is a standalone `package main` file, so Go commands name the file explicitly (`go build rektor87_server.go`). `build.sh` does that for you.
@@ -53,7 +54,7 @@ The **first player to connect becomes admin** (saved to `world.toml`; bots are s
 | `G` then `P` | Build mode, place prop — `Q/E` yaw, `Z/X` pitch/roll, `N` align to surface, `K` snap to prop, `B` grid snap, `+/-` scale, `0` level |
 | `X` / `Y` | Undo / redo prop placement |
 | `V` / `M` / `U` | Push-to-talk / mute voice / mute world radio |
-| `Tab` | Server directory and bookmarks |
+| `Tab` | Public world list, bookmarks and direct connect |
 | `F1` `F2` `F3` `F5` `F12` | Help / settings / online players / hot-reload models / screenshot |
 
 ## Chat commands
@@ -73,7 +74,7 @@ The **first player to connect becomes admin** (saved to `world.toml`; bots are s
 -admin        comma-separated admin public keys
 -pow-bits     login proof-of-work difficulty, 0–24 (default 12)
 -trust-proxy  trust X-Real-IP / X-Forwarded-For (only behind your own proxy)
--announce     directory URL to announce this world to every 60 s
+-announce     directory server(s) to list this world in, comma-separated (see Public world list)
 -log          log file path, or "none"
 ```
 
@@ -102,6 +103,33 @@ The **first player to connect becomes admin** (saved to `world.toml`; bots are s
 Only world assets (`.toml`, `.glb`, `.gltf`, `.bin`, `.lua`, common image and audio types) are served; everything else in the folder stays private. `/status.json` and `/directory.json` are always available.
 
 Other server features: federated ban feeds, automatic prop backups, an idle timeout, rotating announcements, and an optional midnight "horror mode" window (00:00–03:00) — all set under `[rules]` in `world.toml`.
+
+## Public world list
+
+Press `Tab` in the client to see worlds you can join. The list is built from three places:
+
+1. **`directory.json` in this repo** — fetched from GitHub when the screen opens. It names worlds that are always shown and directory servers to ask for more.
+2. **Directory servers** — every rektor87 server is also a directory at `/directory.json`. It lists itself plus any world that announces to it.
+3. **Your bookmarks** (`/fav`), marked with `*`.
+
+**List your world.** Either:
+
+- announce to a directory server — it then shows up live, with player counts, for as long as it is running:
+  ```sh
+  ./rektor87-server -domain play.example.org -announce http://directory.example.org:7777
+  ```
+  `-announce` takes several comma-separated directories. The directory only accepts a world whose address points back at the machine announcing it, so `-domain` must be the public name or IP players use.
+- or open a pull request adding it to `directory.json`:
+  ```json
+  {
+    "directories": ["directory.example.org:7777"],
+    "worlds": [{ "title": "My World", "world_url": "play.example.org:7777" }]
+  }
+  ```
+
+**Run a directory.** Start any server on a public address; other worlds point `-announce` at it. Add it under `"directories"` in `directory.json` so every client asks it.
+
+**Client settings** (`settings.toml`): `directories = ["host:port"]` adds your own directory servers; `world_list_url = "off"` stops the client from fetching the list from GitHub, or set it to your own URL.
 
 ## NPC bots
 

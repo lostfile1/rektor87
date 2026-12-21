@@ -427,6 +427,8 @@ type ClientSettings struct {
 	BlockedHashes map[string]bool         `toml:"blocked_hashes"`
 	IgnoredPeers  map[string]bool         `toml:"ignored_peers"`
 	Bookmarks     []string                `toml:"bookmarks"`
+	Directories   []string                `toml:"directories"`    // extra directory servers (host:port)
+	WorldListURL  string                  `toml:"world_list_url"` // "" = built-in list, "off" = disabled
 	WaypointPins  []string                `toml:"waypoint_pins"`
 	Outfits       map[string]OutfitPreset `toml:"outfits"`
 }
@@ -641,6 +643,16 @@ func saveClientSettings(path string, cfg ClientSettings) {
 			bq[i] = fmt.Sprintf("%q", b)
 		}
 		fmt.Fprintf(&sb, "bookmarks = [%s]\n", strings.Join(bq, ", "))
+	}
+	if len(cfg.Directories) > 0 {
+		dq := make([]string, len(cfg.Directories))
+		for i, d := range cfg.Directories {
+			dq[i] = fmt.Sprintf("%q", d)
+		}
+		fmt.Fprintf(&sb, "directories = [%s]\n", strings.Join(dq, ", "))
+	}
+	if strings.TrimSpace(cfg.WorldListURL) != "" {
+		fmt.Fprintf(&sb, "world_list_url = %q\n", strings.TrimSpace(cfg.WorldListURL))
 	}
 	if len(cfg.WaypointPins) > 0 {
 		pq := make([]string, len(cfg.WaypointPins))
@@ -2043,13 +2055,37 @@ type DirectoryEntry struct {
 	WorldURL      string `json:"world_url"`
 	PlacementMode string `json:"placement_mode"`
 	Online        int    `json:"online"`
+	MaxPlayers    int    `json:"max_players"`
 	Props         int    `json:"props"`
+	MOTD          string `json:"motd"`
 	UptimeSec     int64  `json:"uptime_sec"`
+
+	Saved   bool `json:"-"` // one of the player's bookmarks
+	Offline bool `json:"-"` // did not answer a status check
 }
 
 type DirectoryResponse struct {
 	Worlds []DirectoryEntry `json:"worlds"`
 }
+
+// WorldListFile is the public seed list (directory.json in the rektor87 repo): worlds
+// that are always shown, plus directory servers that report live worlds.
+type WorldListFile struct {
+	Directories []string         `json:"directories"`
+	Worlds      []DirectoryEntry `json:"worlds"`
+}
+
+// defaultWorldListURL is fetched when the directory screen opens. Set
+// world_list_url = "off" in the client config to skip it.
+const defaultWorldListURL = "https://raw.githubusercontent.com/lostfile1/rektor87/main/directory.json"
+
+const (
+	maxDirectorySources = 8
+	maxDirectoryWorlds  = 200
+	maxStatusProbes     = 48
+)
+
+var directoryHTTPClient = &http.Client{Timeout: 4 * time.Second}
 
 func normalizeServerAddr(raw string) string {
 	s := strings.TrimSpace(raw)
@@ -2066,28 +2102,212 @@ func normalizeServerAddr(raw string) string {
 	return s
 }
 
+func fetchJSONLimited(rawURL string, limit int64, v any) bool {
+	resp, err := directoryHTTPClient.Get(rawURL)
+	if err != nil {
+		return false
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return false
+	}
+	body, err := io.ReadAll(io.LimitReader(resp.Body, limit))
+	if err != nil {
+		return false
+	}
+	return json.Unmarshal(body, v) == nil
+}
+
 func fetchServerDirectory(serverAddr string) []DirectoryEntry {
 	addr := normalizeServerAddr(serverAddr)
 	if addr == "" {
 		return nil
 	}
-	resp, err := fastHTTPClient.Get("http://" + addr + "/directory.json")
-	if err != nil {
-		return nil
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode != http.StatusOK {
-		return nil
-	}
-	body, err := io.ReadAll(io.LimitReader(resp.Body, 256*1024))
-	if err != nil {
-		return nil
-	}
 	var dr DirectoryResponse
-	if json.Unmarshal(body, &dr) != nil {
+	if !fetchJSONLimited("http://"+addr+"/directory.json", 256*1024, &dr) {
 		return nil
 	}
 	return dr.Worlds
+}
+
+// resolveWorldListURL maps the config value to the URL to fetch ("" = disabled).
+func resolveWorldListURL(configured string) string {
+	c := strings.TrimSpace(configured)
+	switch {
+	case c == "":
+		return defaultWorldListURL
+	case strings.EqualFold(c, "off") || strings.EqualFold(c, "none"):
+		return ""
+	case strings.HasPrefix(c, "https://") || strings.HasPrefix(c, "http://"):
+		return c
+	}
+	return ""
+}
+
+func cleanDirectoryEntry(w DirectoryEntry) (DirectoryEntry, bool) {
+	addr := normalizeServerAddr(w.WorldURL)
+	if addr == "" {
+		addr = normalizeServerAddr(w.Domain)
+	}
+	if addr == "" || len(addr) > 120 || strings.ContainsAny(addr, " \t\r\n/\\@?#") {
+		return w, false
+	}
+	w.WorldURL = addr
+	w.Title = sanitizeText(strings.TrimSpace(w.Title), 40)
+	if w.Title == "" {
+		w.Title = "Untitled World"
+	}
+	w.PlacementMode = sanitizeText(w.PlacementMode, 16)
+	w.MOTD = sanitizeText(w.MOTD, 120)
+	if w.Online < 0 {
+		w.Online = 0
+	}
+	if w.MaxPlayers < 0 {
+		w.MaxPlayers = 0
+	}
+	return w, true
+}
+
+// gatherDirectory builds the world list for the directory screen from every source:
+// the server we're on, directory servers from the config and the public seed list,
+// worlds named in the seed list, and the player's bookmarks. Live directories report
+// player counts themselves; seed-list worlds and bookmarks are checked directly.
+func gatherDirectory(currentServer string, extraDirs []string, worldListURL string, bookmarks []string) []DirectoryEntry {
+	var seed WorldListFile
+	if worldListURL != "" {
+		fetchJSONLimited(worldListURL, 256*1024, &seed)
+	}
+
+	var sources []string
+	seenSrc := make(map[string]bool)
+	for _, src := range append(append([]string{currentServer}, extraDirs...), seed.Directories...) {
+		if addr := normalizeServerAddr(src); addr != "" && !seenSrc[addr] && len(sources) < maxDirectorySources {
+			seenSrc[addr] = true
+			sources = append(sources, addr)
+		}
+	}
+	fetched := make([][]DirectoryEntry, len(sources))
+	var wg sync.WaitGroup
+	for i, src := range sources {
+		wg.Add(1)
+		go func(i int, src string) {
+			defer wg.Done()
+			fetched[i] = fetchServerDirectory(src)
+		}(i, src)
+	}
+	wg.Wait()
+
+	var out []DirectoryEntry
+	index := make(map[string]int)
+	add := func(w DirectoryEntry) int {
+		w, ok := cleanDirectoryEntry(w)
+		if !ok {
+			return -1
+		}
+		if i, dup := index[w.WorldURL]; dup {
+			return i
+		}
+		if len(out) >= maxDirectoryWorlds {
+			return -1
+		}
+		index[w.WorldURL] = len(out)
+		out = append(out, w)
+		return len(out) - 1
+	}
+	for _, list := range fetched {
+		for _, w := range list {
+			add(w)
+		}
+	}
+
+	// Entries nobody vouched for live: ask each world for its own status.
+	var probe []int
+	needsProbe := make(map[int]bool)
+	for _, w := range seed.Worlds {
+		before := len(out)
+		if i := add(DirectoryEntry{Title: w.Title, WorldURL: w.WorldURL, Domain: w.Domain, MOTD: w.MOTD}); i >= before && !needsProbe[i] {
+			needsProbe[i] = true
+			probe = append(probe, i)
+		}
+	}
+	for _, bm := range bookmarks {
+		addrPart, titlePart, hasNote := strings.Cut(bm, "|")
+		lbl := "Saved Bookmark"
+		if hasNote && strings.TrimSpace(titlePart) != "" {
+			lbl = strings.TrimSpace(titlePart)
+		}
+		before := len(out)
+		i := add(DirectoryEntry{Title: lbl, WorldURL: addrPart})
+		if i < 0 {
+			continue
+		}
+		out[i].Saved = true
+		if i >= before && !needsProbe[i] {
+			needsProbe[i] = true
+			probe = append(probe, i)
+		}
+	}
+	if len(probe) > maxStatusProbes {
+		probe = probe[:maxStatusProbes]
+	}
+	sem := make(chan struct{}, 8)
+	for _, i := range probe {
+		wg.Add(1)
+		go func(i int) {
+			defer wg.Done()
+			sem <- struct{}{}
+			defer func() { <-sem }()
+			var st DirectoryEntry
+			if !fetchJSONLimited("http://"+out[i].WorldURL+"/status.json", 16*1024, &st) {
+				out[i].Offline = true
+				return
+			}
+			st.WorldURL, st.Domain = out[i].WorldURL, ""
+			if live, ok := cleanDirectoryEntry(st); ok {
+				if out[i].Saved && out[i].Title != "Saved Bookmark" {
+					live.Title = out[i].Title // keep the player's own label
+				}
+				live.Saved = out[i].Saved
+				out[i] = live
+			}
+		}(i)
+	}
+	wg.Wait()
+
+	// Bookmarks first, then busiest, offline last.
+	sort.SliceStable(out, func(a, b int) bool {
+		x, y := out[a], out[b]
+		if x.Offline != y.Offline {
+			return !x.Offline
+		}
+		if x.Saved != y.Saved {
+			return x.Saved
+		}
+		if x.Online != y.Online {
+			return x.Online > y.Online
+		}
+		return strings.ToLower(x.Title) < strings.ToLower(y.Title)
+	})
+	return out
+}
+
+// directoryRowText is one line of the directory screen.
+func directoryRowText(w DirectoryEntry) string {
+	players := fmt.Sprintf("%d online", w.Online)
+	if w.MaxPlayers > 0 {
+		players = fmt.Sprintf("%d/%d online", w.Online, w.MaxPlayers)
+	}
+	if w.Offline {
+		players = "offline"
+	}
+	row := fmt.Sprintf("%s  (%s)  -  %s", w.Title, w.WorldURL, players)
+	if w.PlacementMode != "" && !w.Offline {
+		row += "  -  " + w.PlacementMode
+	}
+	if w.Saved {
+		row = "* " + row
+	}
+	return row
 }
 
 type LuaWorldEnv struct {
@@ -3663,6 +3883,7 @@ func main() {
 	portalDwellName := ""
 	portalDwellSec := float32(0)
 	var dirMu sync.RWMutex
+	var dirLoading atomic.Bool
 	var dirWorlds []DirectoryEntry
 	dirCursor := 0
 	hopToServer := func(targetAddr string) {
@@ -4263,52 +4484,29 @@ func main() {
 				dirCursor = 0
 				invOpen, helpOpen, settingsOpen, peersOpen = false, false, false, false
 				if serverModalOpen {
+					// Bookmarks show instantly; the network sources fill in behind them.
 					var initial []DirectoryEntry
 					for _, bm := range cfg.Bookmarks {
 						addrPart, titlePart, hasNote := strings.Cut(bm, "|")
-						addrPart = normalizeServerAddr(addrPart)
 						lbl := "Saved Bookmark"
 						if hasNote && strings.TrimSpace(titlePart) != "" {
-							lbl = sanitizeText(strings.TrimSpace(titlePart), 32)
+							lbl = strings.TrimSpace(titlePart)
 						}
-						if addrPart != "" {
-							initial = append(initial, DirectoryEntry{Title: lbl, Domain: addrPart, WorldURL: addrPart, PlacementMode: "saved"})
+						if e, ok := cleanDirectoryEntry(DirectoryEntry{Title: lbl, WorldURL: addrPart, Saved: true}); ok {
+							initial = append(initial, e)
 						}
 					}
 					dirMu.Lock()
 					dirWorlds = initial
 					dirMu.Unlock()
-					go func(curSrv string, bms []string) {
-						fetched := fetchServerDirectory(curSrv)
-						var combined []DirectoryEntry
-						seen := make(map[string]bool)
-						for _, w := range fetched {
-							addr := normalizeServerAddr(w.WorldURL)
-							if addr == "" {
-								addr = normalizeServerAddr(w.Domain)
-							}
-							if addr != "" && !seen[addr] {
-								seen[addr] = true
-								w.WorldURL = addr
-								combined = append(combined, w)
-							}
-						}
-						for _, bm := range bms {
-							addrPart, titlePart, hasNote := strings.Cut(bm, "|")
-							addr := normalizeServerAddr(addrPart)
-							lbl := "Saved Bookmark"
-							if hasNote && strings.TrimSpace(titlePart) != "" {
-								lbl = sanitizeText(strings.TrimSpace(titlePart), 32)
-							}
-							if addr != "" && !seen[addr] {
-								seen[addr] = true
-								combined = append(combined, DirectoryEntry{Title: lbl, Domain: addr, WorldURL: addr, PlacementMode: "bookmark"})
-							}
-						}
+					dirLoading.Store(true)
+					go func(curSrv string, dirs []string, listURL string, bms []string) {
+						combined := gatherDirectory(curSrv, dirs, listURL, bms)
 						dirMu.Lock()
 						dirWorlds = combined
 						dirMu.Unlock()
-					}(activeServer, append([]string(nil), cfg.Bookmarks...))
+						dirLoading.Store(false)
+					}(activeServer, append([]string(nil), cfg.Directories...), resolveWorldListURL(cfg.WorldListURL), append([]string(nil), cfg.Bookmarks...))
 				}
 			}
 			if rl.IsKeyPressed(rl.KeyI) {
@@ -7127,23 +7325,37 @@ func main() {
 			drawUIText("Direct address (host:port) or select from directory/bookmarks below:", mx+24, my+50, 15, rl.LightGray)
 			drawGlassPanel(mx+24, my+76, mw-48, 36, rl.Lime, 240)
 			drawUIText(serverInput+"_", mx+36, my+85, 18, rl.Lime)
-			drawUIText("DISCOVERED WORLDS & SAVED BOOKMARKS (/fav to bookmark current):", mx+24, my+126, 14, rl.SkyBlue)
 			dirMu.RLock()
 			dirSnap := append([]DirectoryEntry(nil), dirWorlds...)
 			dirMu.RUnlock()
+			dirHeader := fmt.Sprintf("PUBLIC WORLDS & BOOKMARKS (%d)  -  * = bookmarked, /fav saves the current world", len(dirSnap))
+			if dirLoading.Load() {
+				dirHeader = "PUBLIC WORLDS & BOOKMARKS  -  looking for worlds..."
+			}
+			drawUIText(dirHeader, mx+24, my+126, 14, rl.SkyBlue)
 			if len(dirSnap) == 0 {
-				drawUIText("No directory entries or bookmarks yet.", mx+24, my+154, 15, rl.Gray)
+				if !dirLoading.Load() {
+					drawUIText("No worlds listed yet. Type a host:port above to connect directly.", mx+24, my+154, 15, rl.Gray)
+				}
 			} else {
-				for i, dw := range dirSnap {
-					if i >= 6 {
-						break
-					}
+				// Six rows fit; keep the selected one in view.
+				const dirRows = 6
+				sel := dirCursor % len(dirSnap)
+				first := 0
+				if sel >= dirRows {
+					first = sel - dirRows + 1
+				}
+				for row := 0; row < dirRows && first+row < len(dirSnap); row++ {
+					i := first + row
+					dw := dirSnap[i]
 					pref, col := "   ", rl.RayWhite
-					if i == dirCursor%len(dirSnap) {
+					if dw.Offline {
+						col = rl.Gray
+					}
+					if i == sel {
 						pref, col = "-> ", rl.Gold
 					}
-					meta := fmt.Sprintf("%s%s  (%s)  -  %d online  -  %s", pref, dw.Title, dw.WorldURL, dw.Online, dw.PlacementMode)
-					drawUIText(truncateToWidth(meta, 15, mw-48), mx+24, my+int32(154+i*30), 15, col)
+					drawUIText(truncateToWidth(pref+directoryRowText(dw), 15, mw-48), mx+24, my+int32(154+row*30), 15, col)
 				}
 			}
 			drawUIText("[Up/Dn] Pick World  -  [Enter] Connect  -  [Ctrl+V] Paste  -  [Esc] Cancel", mx+24, my+mh-34, 14, rl.Gold)
