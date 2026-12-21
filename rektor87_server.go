@@ -527,7 +527,11 @@ func main() {
 					_ = writeFileAtomic(filepath.Join(dir, "world.toml"), []byte(strings.Join(lines, "\n")))
 				}
 			}
-			sub := newWorld(opts, name, dir, strings.TrimSuffix(joinURL, "/world.toml")+"/"+name+"/world.toml", srv)
+			// -placement is the default for new worlds; after that each sub-world's own
+			// world.toml decides, so worlds on one server can have different rules.
+			subOpts := opts
+			subOpts.placementExplicit = false
+			sub := newWorld(subOpts, name, dir, strings.TrimSuffix(joinURL, "/world.toml")+"/"+name+"/world.toml", srv)
 			subWorlds[name] = sub
 			allWorlds = append(allWorlds, sub)
 		}
@@ -828,8 +832,34 @@ func (s *Rektor87Server) stdinAdminLoop() {
 			continue
 		}
 		switch {
+		case line == "worlds":
+			for _, w := range append([]*Rektor87Server{s}, s.siblings...) {
+				st := w.statusSnapshot()
+				name, mark := w.worldName, ""
+				if name == "" {
+					name = "main"
+				}
+				if w == s {
+					mark = "  <- console"
+				}
+				log.Printf("World %-12s %q  players=%d props=%d building=%s  %s%s", name, st.Title, st.Online, st.Props, st.PlacementMode, strings.TrimSuffix(strings.TrimPrefix(st.WorldURL, "http://"), "/world.toml"), mark)
+			}
+		case strings.HasPrefix(line, "world "):
+			want := strings.ToLower(strings.TrimSpace(strings.TrimPrefix(line, "world ")))
+			var target *Rektor87Server
+			for _, w := range append([]*Rektor87Server{s}, s.siblings...) {
+				if w.worldName == want || (w.worldName == "" && want == "main") {
+					target = w
+				}
+			}
+			if target == nil {
+				log.Printf("No world named %q here (type: worlds)", want)
+			} else {
+				s = target
+				log.Printf("Console now controls world %q — commands below apply to it", want)
+			}
 		case line == "help":
-			log.Printf("Console commands: status | peers | debug | verbose | reload | say <msg> | setmotd <text|clear> | setplacement <mode> | backupprops | listbackups | restoreprops <file> | kick <nick|pubkey> | ban <nick|pubkey> | unban <pubkey|ip|hwid> | blockhash <sha256> | unblockhash <sha256> | clearprops")
+			log.Printf("Console commands: worlds | world <name|main> | status | peers | debug | verbose | reload | say <msg> | setmotd <text|clear> | setplacement <mode> | backupprops | listbackups | restoreprops <file> | kick <nick|pubkey> | ban <nick|pubkey> | unban <pubkey|ip|hwid> | blockhash <sha256> | unblockhash <sha256> | clearprops")
 		case line == "peers":
 			s.mu.RLock()
 			if len(s.clients) == 0 {
@@ -1816,7 +1846,25 @@ func (s *Rektor87Server) handleLandingPage(w http.ResponseWriter, r *http.Reques
 	portals := append([]WorldPortal(nil), s.worldPortals...)
 	radioTitle, radioURL := s.radioTitle, s.radioURL
 	s.mu.RUnlock()
-	uptime := int64(time.Since(s.startedAt).Seconds())
+	uptime := time.Since(s.startedAt).Round(time.Second).String()
+	joinAddr := strings.TrimSuffix(strings.TrimPrefix(strings.TrimPrefix(worldURL, "https://"), "http://"), "/world.toml")
+
+	// Other worlds hosted by this server, with links to their pages.
+	var worldsHTML strings.Builder
+	for _, sib := range s.siblings {
+		st := sib.statusSnapshot()
+		href := "/"
+		if sib.worldName != "" {
+			href = "/" + sib.worldName + "/"
+		}
+		addr := strings.TrimSuffix(strings.TrimPrefix(strings.TrimPrefix(st.WorldURL, "https://"), "http://"), "/world.toml")
+		fmt.Fprintf(&worldsHTML, `<li><a href="%s"><strong>%s</strong></a> <span class="mono">(%s)</span> <span class="muted">&mdash; %d online</span></li>`,
+			html.EscapeString(href), html.EscapeString(st.Title), html.EscapeString(addr), st.Online)
+	}
+	worldsBlock := ""
+	if worldsHTML.Len() > 0 {
+		worldsBlock = `<div style="margin-top:14px;"><strong>Other worlds on this server:</strong><ul>` + worldsHTML.String() + `</ul></div>`
+	}
 
 	var portalHTML strings.Builder
 	if len(portals) == 0 {
@@ -1860,14 +1908,15 @@ h1{margin:0 0 6px;font-size:1.45rem;color:#f8fafc}.sub{color:#38bdf8;font-size:0
 <div class="stat"><div class="k">Peers Online</div><div class="v">%d</div></div>
 <div class="stat"><div class="k">World Props</div><div class="v">%d</div></div>
 <div class="stat"><div class="k">Placement</div><div class="v">%s</div></div>
-<div class="stat"><div class="k">Uptime</div><div class="v">%ds</div></div>
+<div class="stat"><div class="k">Uptime</div><div class="v">%s</div></div>
 </div>
-<div class="join-box"><div class="mono">Manifest: <a href="world.toml">%s</a> &bull; <a href="status.json">status.json</a> &bull; <a href="directory.json">directory.json</a></div></div>
+<div class="join-box"><div><strong>Join from the rektor87 client:</strong> <span class="mono">%s</span></div>
+<div class="mono" style="margin-top:8px;"><a href="world.toml">world.toml</a> &bull; <a href="status.json">status.json</a> &bull; <a href="directory.json">directory.json</a></div></div>
 <div style="margin-bottom:14px;"><strong>World Radio:</strong> %s</div>
-<div><strong>Active Portals:</strong><ul>%s</ul></div>
+<div><strong>Active Portals:</strong><ul>%s</ul></div>%s
 </div></body></html>`,
 		html.EscapeString(title), html.EscapeString(title), html.EscapeString(domain), ProtocolVersion,
-		motdBlock, online, props, html.EscapeString(placement), uptime, html.EscapeString(worldURL), radioBlock, portalHTML.String())
+		motdBlock, online, props, html.EscapeString(placement), html.EscapeString(uptime), html.EscapeString(joinAddr), radioBlock, portalHTML.String(), worldsBlock)
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	w.Header().Set("Cache-Control", "no-store")
 	if r.Method != http.MethodHead {

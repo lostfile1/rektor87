@@ -6,6 +6,7 @@
 
 # Local runtime data
 /rektor87_world/
+/worlds/
 /npc.json
 /props/
 *.log
