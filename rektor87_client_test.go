@@ -107,7 +107,7 @@ func TestGatherDirectory(t *testing.T) {
 	directory := serve(map[string]string{"/directory.json": `{"worlds":[
 		{"title":"Busy World","world_url":"http://busy.example:7777/world.toml","online":9},
 		{"title":"Quiet World","world_url":"quiet.example:7777","online":1},
-		{"title":"Bad","world_url":"http://evil.example/../../x y"},
+		{"title":"Bad","world_url":"http://evil host@x:7777"},
 		{"title":"Dup","world_url":"` + seedWorld + `","online":3}]}`})
 	// The server we're connected to has no directory of its own.
 	current := serve(map[string]string{})
@@ -121,9 +121,9 @@ func TestGatherDirectory(t *testing.T) {
 		rows = append(rows, directoryRowText(w))
 	}
 	want := []string{
-		"* Quiet World  (quiet.example:7777)  -  1 online",
-		"Busy World  (busy.example:7777)  -  9 online",
-		"Dup  (" + seedWorld + ")  -  3 online",
+		"* Quiet World  (quiet.example:7777)  -  1",
+		"Busy World  (busy.example:7777)  -  9",
+		"Dup  (" + seedWorld + ")  -  3",
 		"* My Dead Server  (127.0.0.1:1)  -  offline",
 	}
 	if strings.Join(rows, "\n") != strings.Join(want, "\n") {
@@ -132,11 +132,36 @@ func TestGatherDirectory(t *testing.T) {
 
 	// With the list switched off and no directories, only bookmarks remain.
 	got = gatherDirectory(current, nil, resolveWorldListURL("off"), []string{seedWorld})
-	if len(got) != 1 || directoryRowText(got[0]) != "* Seed World  ("+seedWorld+")  -  3/16 online  -  persistent" {
+	if len(got) != 1 || directoryRowText(got[0]) != "* Seed World  ("+seedWorld+")  -  3 / 16  -  open" {
 		t.Errorf("bookmark-only directory = %+v", got)
 	}
 
 	if resolveWorldListURL("") != defaultWorldListURL || resolveWorldListURL("ftp://x") != "" || resolveWorldListURL("https://x/y.json") != "https://x/y.json" {
 		t.Error("resolveWorldListURL mapping is wrong")
+	}
+}
+
+func TestServerAddresses(t *testing.T) {
+	cases := map[string]string{
+		"play.example.org":                              "play.example.org:7777",
+		"play.example.org:9000":                         "play.example.org:9000",
+		"http://play.example.org:7777/world.toml":       "play.example.org:7777",
+		"http://play.example.org:7777/arena/world.toml": "play.example.org:7777/arena",
+		"play.example.org/Arena/":                       "play.example.org:7777/arena",
+		"rektor87://10.0.0.5:7777/shop":                 "10.0.0.5:7777/shop",
+		"play.example.org:7777/../../etc":               "play.example.org:7777",
+		"play.example.org:7777/a/b":                     "play.example.org:7777",
+		"":                                              "",
+	}
+	for in, want := range cases {
+		if got := normalizeServerAddr(in); got != want {
+			t.Errorf("normalizeServerAddr(%q) = %q, want %q", in, got, want)
+		}
+	}
+	if h := serverHostOnly("play.example.org:7777/arena"); h != "play.example.org" {
+		t.Errorf("serverHostOnly = %q", h)
+	}
+	if e, ok := cleanDirectoryEntry(DirectoryEntry{Title: "Arena", WorldURL: "http://play.example.org:7777/arena/world.toml"}); !ok || e.WorldURL != "play.example.org:7777/arena" {
+		t.Errorf("directory entry for a sub-world rejected: %+v %v", e, ok)
 	}
 }

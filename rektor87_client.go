@@ -2087,6 +2087,8 @@ const (
 
 var directoryHTTPClient = &http.Client{Timeout: 4 * time.Second}
 
+// normalizeServerAddr reduces anything a player might type or a server might send
+// to "host:port" or, for a world on a multi-world server, "host:port/world".
 func normalizeServerAddr(raw string) string {
 	s := strings.TrimSpace(raw)
 	s = strings.TrimPrefix(s, "rektor87://")
@@ -2096,10 +2098,40 @@ func normalizeServerAddr(raw string) string {
 	s = strings.TrimPrefix(s, "wss://")
 	s = strings.TrimSuffix(s, "/world.toml")
 	s = strings.TrimRight(s, "/")
-	if s != "" && !strings.Contains(s, ":") {
-		s += ":7777"
+	host, world, _ := strings.Cut(s, "/")
+	if host == "" {
+		return ""
 	}
-	return s
+	if !strings.Contains(host, ":") {
+		host += ":7777"
+	}
+	if world = strings.ToLower(world); isWorldPathName(world) {
+		return host + "/" + world
+	}
+	return host
+}
+
+// isWorldPathName matches the sub-world names a server accepts (a-z, 0-9, '-', '_').
+func isWorldPathName(name string) bool {
+	if name == "" || len(name) > 32 {
+		return false
+	}
+	for i := 0; i < len(name); i++ {
+		c := name[i]
+		if !((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || ((c == '-' || c == '_') && i > 0)) {
+			return false
+		}
+	}
+	return true
+}
+
+// serverHostOnly is the bare host of a normalized address: what login signatures are bound to.
+func serverHostOnly(addr string) string {
+	hostPort, _, _ := strings.Cut(addr, "/")
+	if h, _, err := net.SplitHostPort(hostPort); err == nil && h != "" {
+		return h
+	}
+	return hostPort
 }
 
 func fetchJSONLimited(rawURL string, limit int64, v any) bool {
@@ -2149,7 +2181,7 @@ func cleanDirectoryEntry(w DirectoryEntry) (DirectoryEntry, bool) {
 	if addr == "" {
 		addr = normalizeServerAddr(w.Domain)
 	}
-	if addr == "" || len(addr) > 120 || strings.ContainsAny(addr, " \t\r\n/\\@?#") {
+	if addr == "" || len(addr) > 120 || strings.ContainsAny(addr, " \t\r\n\\@?#") {
 		return w, false
 	}
 	w.WorldURL = addr
@@ -2291,18 +2323,42 @@ func gatherDirectory(currentServer string, extraDirs []string, worldListURL stri
 	return out
 }
 
-// directoryRowText is one line of the directory screen.
-func directoryRowText(w DirectoryEntry) string {
-	players := fmt.Sprintf("%d online", w.Online)
-	if w.MaxPlayers > 0 {
-		players = fmt.Sprintf("%d/%d online", w.Online, w.MaxPlayers)
+// directoryPlayersText is the PLAYERS column of the world list.
+func directoryPlayersText(w DirectoryEntry) string {
+	switch {
+	case w.Offline:
+		return "offline"
+	case w.MaxPlayers > 0:
+		return fmt.Sprintf("%d / %d", w.Online, w.MaxPlayers)
 	}
+	return fmt.Sprintf("%d", w.Online)
+}
+
+// directoryModeText is the BUILDING column: the placement mode in plain words.
+func directoryModeText(w DirectoryEntry) string {
 	if w.Offline {
-		players = "offline"
+		return ""
 	}
-	row := fmt.Sprintf("%s  (%s)  -  %s", w.Title, w.WorldURL, players)
-	if w.PlacementMode != "" && !w.Offline {
-		row += "  -  " + w.PlacementMode
+	switch w.PlacementMode {
+	case "persistent":
+		return "open"
+	case "ephemeral":
+		return "temporary"
+	case "admin_only":
+		return "admins"
+	case "verified_only":
+		return "builders"
+	case "forbid":
+		return "off"
+	}
+	return ""
+}
+
+// directoryRowText is a one-line summary of a world (used by tests and logs).
+func directoryRowText(w DirectoryEntry) string {
+	row := fmt.Sprintf("%s  (%s)  -  %s", w.Title, w.WorldURL, directoryPlayersText(w))
+	if mode := directoryModeText(w); mode != "" {
+		row += "  -  " + mode
 	}
 	if w.Saved {
 		row = "* " + row
@@ -3636,10 +3692,7 @@ func main() {
 		if addrStr == "" {
 			addrStr = "127.0.0.1:7777"
 		}
-		hostOnly := addrStr
-		if h, _, err := net.SplitHostPort(addrStr); err == nil && h != "" {
-			hostOnly = h
-		}
+		hostOnly := serverHostOnly(addrStr)
 		m, envPath, err := fetchManifestAndEnv("http://"+addrStr, cacheDir)
 		if err != nil {
 			log.Printf("Using fallback local plaza (%v)", err)
@@ -7318,28 +7371,39 @@ func main() {
 
 		if serverModalOpen {
 			drawModalBackdrop(sw, sh)
-			mw, mh := int32(680), int32(390)
+			mw, mh := int32(760), int32(430)
 			mx, my := (sw-mw)/2, (sh-mh)/2
 			drawGlassPanel(mx, my, mw, mh, hudAccent, 248)
-			drawUITextShadow("REKTOR87 SERVER DIRECTORY & DIRECT CONNECT", mx+24, my+18, 19, rl.SkyBlue)
-			drawUIText("Direct address (host:port) or select from directory/bookmarks below:", mx+24, my+50, 15, rl.LightGray)
-			drawGlassPanel(mx+24, my+76, mw-48, 36, rl.Lime, 240)
-			drawUIText(serverInput+"_", mx+36, my+85, 18, rl.Lime)
+			drawUITextShadow("WORLDS", mx+24, my+18, 21, rl.SkyBlue)
 			dirMu.RLock()
 			dirSnap := append([]DirectoryEntry(nil), dirWorlds...)
 			dirMu.RUnlock()
-			dirHeader := fmt.Sprintf("PUBLIC WORLDS & BOOKMARKS (%d)  -  * = bookmarked, /fav saves the current world", len(dirSnap))
+			dirStatus := fmt.Sprintf("%d found", len(dirSnap))
 			if dirLoading.Load() {
-				dirHeader = "PUBLIC WORLDS & BOOKMARKS  -  looking for worlds..."
+				dirStatus = "searching..."
 			}
-			drawUIText(dirHeader, mx+24, my+126, 14, rl.SkyBlue)
+			drawUIText(dirStatus, mx+mw-24-uiTextWidth(dirStatus, 14), my+23, 14, rl.Gray)
+
+			// Address box: what Enter connects to.
+			drawGlassPanel(mx+24, my+54, mw-48, 36, rl.Lime, 240)
+			drawUIText(truncateToWidth(serverInput, 18, mw-90)+"_", mx+36, my+63, 18, rl.Lime)
+
+			// Table: world | players | building | address.
+			colWorld, colPlayers, colMode, colAddr := mx+52, mx+320, mx+420, mx+520
+			headY := my + 108
+			drawUIText("WORLD", colWorld, headY, 13, rl.Gray)
+			drawUIText("PLAYERS", colPlayers, headY, 13, rl.Gray)
+			drawUIText("BUILDING", colMode, headY, 13, rl.Gray)
+			drawUIText("ADDRESS", colAddr, headY, 13, rl.Gray)
+			rl.DrawRectangle(mx+24, headY+20, mw-48, 1, rl.NewColor(120, 140, 170, 90))
+
+			const dirRows, dirRowH = 8, 30
+			rowsY := headY + 28
 			if len(dirSnap) == 0 {
 				if !dirLoading.Load() {
-					drawUIText("No worlds listed yet. Type a host:port above to connect directly.", mx+24, my+154, 15, rl.Gray)
+					drawUIText("No worlds listed yet. Type an address above and press Enter.", mx+36, rowsY+8, 15, rl.Gray)
 				}
 			} else {
-				// Six rows fit; keep the selected one in view.
-				const dirRows = 6
 				sel := dirCursor % len(dirSnap)
 				first := 0
 				if sel >= dirRows {
@@ -7348,17 +7412,34 @@ func main() {
 				for row := 0; row < dirRows && first+row < len(dirSnap); row++ {
 					i := first + row
 					dw := dirSnap[i]
-					pref, col := "   ", rl.RayWhite
+					y := rowsY + int32(row*dirRowH)
+					col := rl.RayWhite
 					if dw.Offline {
 						col = rl.Gray
 					}
 					if i == sel {
-						pref, col = "-> ", rl.Gold
+						rl.DrawRectangle(mx+24, y-3, mw-48, dirRowH-4, rl.NewColor(hudAccent.R, hudAccent.G, hudAccent.B, 55))
+						rl.DrawRectangle(mx+24, y-3, 3, dirRowH-4, hudAccent)
+						if !dw.Offline {
+							col = rl.Gold
+						}
 					}
-					drawUIText(truncateToWidth(pref+directoryRowText(dw), 15, mw-48), mx+24, my+int32(154+row*30), 15, col)
+					if dw.Saved {
+						drawUIText("*", mx+34, y+2, 16, rl.Gold)
+					}
+					players, mode := directoryPlayersText(dw), directoryModeText(dw)
+					drawUIText(truncateToWidth(dw.Title, 16, colPlayers-colWorld-14), colWorld, y+2, 16, col)
+					drawUIText(players, colPlayers, y+2, 16, col)
+					drawUIText(mode, colMode, y+2, 16, col)
+					drawUIText(truncateToWidth(dw.WorldURL, 14, mx+mw-28-colAddr), colAddr, y+3, 14, rl.LightGray)
+				}
+				if len(dirSnap) > dirRows {
+					more := fmt.Sprintf("%d-%d of %d", first+1, first+dirRows, len(dirSnap))
+					drawUIText(more, mx+mw-24-uiTextWidth(more, 13), rowsY+int32(dirRows*dirRowH)+2, 13, rl.Gray)
 				}
 			}
-			drawUIText("[Up/Dn] Pick World  -  [Enter] Connect  -  [Ctrl+V] Paste  -  [Esc] Cancel", mx+24, my+mh-34, 14, rl.Gold)
+			drawUIText("* bookmarked (/fav)", mx+24, my+mh-56, 13, rl.Gray)
+			drawUIText("[Up/Down] Pick   [Enter] Join   [Ctrl+V] Paste   [Esc] Close", mx+24, my+mh-34, 14, rl.Gold)
 		}
 
 		if pendingDrop == nil {

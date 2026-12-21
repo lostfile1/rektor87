@@ -1312,6 +1312,8 @@ func clampNPCScale(v float64) float32 {
 	return float32(v)
 }
 
+// normalizeWSAddr turns "host[:port][/world]" into the WebSocket URL and the bare
+// host that the login signature is bound to.
 func normalizeWSAddr(raw string) (string, string) {
 	s := strings.TrimSpace(raw)
 	s = strings.TrimPrefix(s, "ws://")
@@ -1321,14 +1323,19 @@ func normalizeWSAddr(raw string) (string, string) {
 	if s == "" {
 		s = "127.0.0.1:7777"
 	}
-	if !strings.Contains(s, ":") {
-		s += ":7777"
+	hostPort, world, _ := strings.Cut(s, "/")
+	if !strings.Contains(hostPort, ":") {
+		hostPort += ":7777"
 	}
-	host := s
-	if h, _, err := net.SplitHostPort(s); err == nil && h != "" {
+	host := hostPort
+	if h, _, err := net.SplitHostPort(hostPort); err == nil && h != "" {
 		host = h
 	}
-	return "ws://" + s + "/", host
+	wsURL := "ws://" + hostPort + "/"
+	if world != "" {
+		wsURL += strings.ToLower(world) + "/"
+	}
+	return wsURL, host
 }
 
 func main() {

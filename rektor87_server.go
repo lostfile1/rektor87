@@ -52,6 +52,7 @@ const (
 	WriteWait              = 5 * time.Second
 	OutboundQueueSize      = 128
 	MaxVoiceFramesPerSec   = 120
+	maxAnnouncedPerHost    = 32 // one machine may host many worlds, but not fill the directory
 )
 
 func checkPoWTarget(nonce, pubHex string, counter uint64, bits int) bool {
@@ -338,7 +339,11 @@ type AssetAssembler struct {
 
 type Rektor87Server struct {
 	domain            string
-	domainExplicit    bool // -domain was given: logins must be signed for exactly that name
+	domainExplicit    bool              // -domain was given: logins must be signed for exactly that name
+	worldName         string            // "" for the main world, else the path segment it is served under
+	parent            *Rektor87Server   // main world, for sub-worlds: its admins are admins here too
+	siblings          []*Rektor87Server // other worlds hosted by this process (fixed after startup)
+	inheritedAdmins   map[string]bool   // admin keys copied from parent
 	worldDir          string
 	auditMu           sync.Mutex
 	serveHTTP         bool
@@ -403,6 +408,7 @@ func main() {
 	addr := flag.String("addr", "0.0.0.0:7777", "Dedicated server listen address (host:port)")
 	domain := flag.String("domain", "", "Public domain or IP bound to Ed25519 challenges (auto-detected from -addr if empty)")
 	worldDir := flag.String("dir", "./rektor87_world", "World folder to initialize, serve, and persist")
+	worldsDir := flag.String("worlds", "", "Folder of extra worlds: each subfolder <name> is hosted at host:port/<name> alongside the main world")
 	serveHTTP := flag.Bool("http", true, "Serve world files, /status.json, and /directory.json on the dedicated server")
 	placement := flag.String("placement", "ephemeral", "Prop placement mode: forbid | ephemeral | admin_only | verified_only | persistent")
 	trustProxy := flag.Bool("trust-proxy", false, "Trust X-Real-IP / X-Forwarded-For headers from a local proxy")
@@ -486,51 +492,52 @@ func main() {
 		log.Fatal(err)
 	}
 
-	srv := &Rektor87Server{
-		domain:            resolvedDomain,
-		domainExplicit:    domainExplicit,
-		worldDir:          *worldDir,
-		serveHTTP:         *serveHTTP,
-		ipHandshakeAt:     make(map[string][]time.Time),
-		placementMode:     *placement,
-		placementExplicit: placementExplicit,
-		trustProxy:        *trustProxy,
-		announceURLs:      announceTargets,
-		announceOK:        make(map[string]bool),
-		worldURL:          joinURL,
-		startedAt:         time.Now(),
-		worldTitle:        "Rektor87 Dedicated World",
-		worldMOTD:         "",
-		worldSpawn:        []float32{0.0, 2.0, 10.0},
-		adminKeys:         make(map[string]bool),
-		cliAdmins:         cliAdmins,
-		bannedKeys:        make(map[string]bool),
-		federatedBans:     true,
-		fedBannedKeys:     make(map[string]bool),
-		bannedIPs:         make(map[string]bool),
-		bannedHWIDs:       make(map[string]bool),
-		blockedItems:      make(map[string]bool),
-		clients:           make(map[string]*ClientConn),
-		props:             make(map[string]WireMsg),
-		propAssemblies:    make(map[string]*AssetAssembler),
-		ipConns:           make(map[string]int),
-		announcedWorlds:   make(map[string]StatusResponse),
-	}
-	srv.verbose.Store(*verboseFlag)
 	clampedPoW := *powBitsFlag
 	if clampedPoW < 0 {
 		clampedPoW = 0
 	} else if clampedPoW > 24 {
 		clampedPoW = 24
 	}
-	srv.powBits.Store(int32(clampedPoW))
-	srv.reloadConfigFiles(true)
-
-	// Use the effective mode (world.toml may override the flag default), otherwise a
-	// world switched to persistent via /setplacement would start empty and then
-	// overwrite world_props.json on the first change.
-	if isPersistentPlacement(srv.placementMode) {
-		srv.loadPersistentProps()
+	opts := worldOptions{
+		domain: resolvedDomain, domainExplicit: domainExplicit, serveHTTP: *serveHTTP,
+		placement: *placement, placementExplicit: placementExplicit, trustProxy: *trustProxy,
+		announceURLs: announceTargets, cliAdmins: cliAdmins, verbose: *verboseFlag, powBits: clampedPoW,
+	}
+	srv := newWorld(opts, "", *worldDir, joinURL, nil)
+	allWorlds := []*Rektor87Server{srv}
+	subWorlds := make(map[string]*Rektor87Server)
+	if strings.TrimSpace(*worldsDir) != "" {
+		names, err := discoverWorldFolders(*worldsDir)
+		if err != nil {
+			log.Fatalf("failed reading -worlds folder %s: %v", *worldsDir, err)
+		}
+		for _, name := range names {
+			dir := filepath.Join(*worldsDir, name)
+			fresh := false
+			if _, err := os.Stat(filepath.Join(dir, "world.toml")); os.IsNotExist(err) {
+				fresh = true
+			}
+			if err := ensureWorldDir(dir, *addr, resolvedDomain, *placement); err != nil {
+				log.Fatalf("failed initializing world folder %s: %v", dir, err)
+			}
+			if fresh {
+				// Give a brand-new world its folder name as a starting title.
+				if raw, err := os.ReadFile(filepath.Join(dir, "world.toml")); err == nil {
+					lines := setTOMLKey(strings.Split(string(raw), "\n"), "world", "title", fmt.Sprintf("title = %q", name))
+					_ = writeFileAtomic(filepath.Join(dir, "world.toml"), []byte(strings.Join(lines, "\n")))
+				}
+			}
+			sub := newWorld(opts, name, dir, strings.TrimSuffix(joinURL, "/world.toml")+"/"+name+"/world.toml", srv)
+			subWorlds[name] = sub
+			allWorlds = append(allWorlds, sub)
+		}
+		for _, w := range allWorlds {
+			for _, other := range allWorlds {
+				if other != w {
+					w.siblings = append(w.siblings, other)
+				}
+			}
+		}
 	}
 	if !domainExplicit {
 		log.Printf("NOTE: -domain not set — logins are accepted for any host name. On a public server pass -domain <your hostname or IP>.")
@@ -541,11 +548,13 @@ func main() {
 
 	bgCtx, bgCancel := context.WithCancel(context.Background())
 	defer bgCancel()
-	go srv.watchLoop(bgCtx)
+	for _, w := range allWorlds {
+		go w.watchLoop(bgCtx)
+	}
 	go srv.stdinAdminLoop()
 
 	mux := http.NewServeMux()
-	mux.HandleFunc("/", srv.handleRoot)
+	mux.Handle("/", &worldRouter{main: srv, worlds: subWorlds})
 
 	httpSrv := &http.Server{
 		Addr:              *addr,
@@ -566,12 +575,17 @@ func main() {
 		log.Printf("World URL    : %s", joinURL)
 		log.Printf("Status URL   : http://%s:%s/status.json", resolvedDomain, port)
 	}
+	for _, w := range allWorlds[1:] {
+		log.Printf("Extra world  : %s  (join with %s:%s/%s, folder %s)", w.worldTitle, resolvedDomain, port, w.worldName, w.worldDir)
+	}
 	if len(announceTargets) > 0 {
 		log.Printf("Announcing   : %s (every 60s) as %s", strings.Join(announceTargets, ", "), joinURL)
 		if ip := net.ParseIP(resolvedDomain); resolvedDomain == "localhost" || (ip != nil && (ip.IsLoopback() || ip.IsUnspecified() || ip.IsPrivate())) {
 			log.Printf("WARNING: this world announces itself as %q, which other players can't reach. Pass -domain <public hostname or IP>.", resolvedDomain)
 		}
-		go srv.announceLoop(bgCtx)
+		for _, w := range allWorlds {
+			go w.announceLoop(bgCtx)
+		}
 	}
 
 	stop := make(chan os.Signal, 1)
@@ -582,7 +596,9 @@ func main() {
 	go func() {
 		for range reloadSig {
 			log.Printf("Received SIGUSR1 — reloading bans.txt, blocked_items.txt, and world.toml")
-			srv.reloadConfigFiles(true)
+			for _, w := range allWorlds {
+				w.reloadConfigFiles(true)
+			}
 		}
 	}()
 
@@ -595,21 +611,190 @@ func main() {
 	<-stop
 	bgCancel()
 	log.Printf("Shutting down rektor87 dedicated server...")
-	srv.broadcast("", WireMsg{Type: "CHAT", Nick: "REKTOR87", Channel: "global", Text: "Server shutting down — saving world state...", Timestamp: time.Now().Unix()}, false)
-	srv.mu.Lock()
-	if isPersistentPlacement(srv.placementMode) && len(srv.props) > 0 {
-		if fname, err := srv.backupPersistentPropsLocked(); err == nil {
-			log.Printf("Saved shutdown prop backup: backups/%s", fname)
+	for _, w := range allWorlds {
+		w.broadcast("", WireMsg{Type: "CHAT", Nick: "REKTOR87", Channel: "global", Text: "Server shutting down — saving world state...", Timestamp: time.Now().Unix()}, false)
+		w.mu.Lock()
+		if isPersistentPlacement(w.placementMode) && len(w.props) > 0 {
+			if fname, err := w.backupPersistentPropsLocked(); err == nil {
+				log.Printf("Saved shutdown prop backup: %s", filepath.Join(w.worldDir, "backups", fname))
+			}
 		}
+		w.mu.Unlock()
 	}
-	srv.mu.Unlock()
 	time.Sleep(250 * time.Millisecond)
-	srv.shutdown()
+	for _, w := range allWorlds {
+		w.shutdown()
+	}
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
 	_ = httpSrv.Shutdown(ctx)
 	_ = httpSrv.Close()
 	log.Printf("Shutdown complete.")
+}
+
+// worldOptions are the process-wide settings every hosted world shares.
+type worldOptions struct {
+	domain            string
+	domainExplicit    bool
+	serveHTTP         bool
+	placement         string
+	placementExplicit bool
+	trustProxy        bool
+	announceURLs      []string
+	cliAdmins         map[string]bool
+	verbose           bool
+	powBits           int
+}
+
+// newWorld builds one hosted world from its folder. name is "" for the main world;
+// sub-worlds get a parent, whose admins also administer them.
+func newWorld(o worldOptions, name, dir, joinURL string, parent *Rektor87Server) *Rektor87Server {
+	w := &Rektor87Server{
+		domain:            o.domain,
+		domainExplicit:    o.domainExplicit,
+		worldName:         name,
+		parent:            parent,
+		inheritedAdmins:   make(map[string]bool),
+		worldDir:          dir,
+		serveHTTP:         o.serveHTTP,
+		ipHandshakeAt:     make(map[string][]time.Time),
+		placementMode:     o.placement,
+		placementExplicit: o.placementExplicit,
+		trustProxy:        o.trustProxy,
+		announceURLs:      o.announceURLs,
+		announceOK:        make(map[string]bool),
+		worldURL:          joinURL,
+		startedAt:         time.Now(),
+		worldTitle:        "Rektor87 Dedicated World",
+		worldSpawn:        []float32{0.0, 2.0, 10.0},
+		adminKeys:         make(map[string]bool),
+		cliAdmins:         o.cliAdmins,
+		bannedKeys:        make(map[string]bool),
+		federatedBans:     true,
+		fedBannedKeys:     make(map[string]bool),
+		bannedIPs:         make(map[string]bool),
+		bannedHWIDs:       make(map[string]bool),
+		blockedItems:      make(map[string]bool),
+		clients:           make(map[string]*ClientConn),
+		props:             make(map[string]WireMsg),
+		propAssemblies:    make(map[string]*AssetAssembler),
+		ipConns:           make(map[string]int),
+		announcedWorlds:   make(map[string]StatusResponse),
+	}
+	w.verbose.Store(o.verbose)
+	w.powBits.Store(int32(o.powBits))
+	// Only the main world hands admin to its first visitor; sub-worlds inherit.
+	w.firstAdminClaimed = parent != nil
+	w.syncInheritedAdmins()
+	w.reloadConfigFiles(true)
+	// Use the effective mode (world.toml may override the flag default), otherwise a
+	// world switched to persistent via /setplacement would start empty and then
+	// overwrite world_props.json on the first change.
+	if isPersistentPlacement(w.placementMode) {
+		w.loadPersistentProps()
+	}
+	return w
+}
+
+var worldNameRe = regexp.MustCompile(`^[a-z0-9][a-z0-9_-]{0,31}$`)
+
+// discoverWorldFolders lists the sub-world names under the -worlds folder. A name is
+// the URL path segment, so only lowercase letters, digits, '-' and '_' are allowed.
+func discoverWorldFolders(root string) ([]string, error) {
+	if err := os.MkdirAll(root, 0755); err != nil {
+		return nil, err
+	}
+	entries, err := os.ReadDir(root)
+	if err != nil {
+		return nil, err
+	}
+	var names []string
+	for _, e := range entries {
+		if !e.IsDir() || strings.HasPrefix(e.Name(), ".") {
+			continue
+		}
+		if !worldNameRe.MatchString(e.Name()) {
+			log.Printf("Skipping world folder %q: names may only use a-z, 0-9, '-' and '_' (max 32)", e.Name())
+			continue
+		}
+		names = append(names, e.Name())
+	}
+	sort.Strings(names)
+	if len(names) > 64 {
+		log.Printf("Hosting the first 64 of %d world folders", len(names))
+		names = names[:64]
+	}
+	return names, nil
+}
+
+// worldRouter sends each request to the world named by the first path segment
+// (host:port/<name>/...), or to the main world when no hosted world has that name.
+type worldRouter struct {
+	main   *Rektor87Server
+	worlds map[string]*Rektor87Server
+}
+
+func (rt *worldRouter) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	seg, rest, _ := strings.Cut(strings.TrimPrefix(r.URL.Path, "/"), "/")
+	sub, ok := rt.worlds[seg]
+	if !ok {
+		rt.main.handleRoot(w, r)
+		return
+	}
+	if !strings.HasPrefix(r.URL.Path, "/"+seg+"/") && !websocket.IsWebSocketUpgrade(r) {
+		// "/arena" -> "/arena/" so relative links on the world's pages resolve.
+		target := "/" + seg + "/"
+		if r.URL.RawQuery != "" {
+			target += "?" + r.URL.RawQuery
+		}
+		http.Redirect(w, r, target, http.StatusMovedPermanently)
+		return
+	}
+	r2 := r.Clone(r.Context())
+	r2.URL.Path = "/" + rest
+	r2.URL.RawPath = ""
+	sub.handleRoot(w, r2)
+}
+
+// syncInheritedAdmins copies the main world's admins into a sub-world, so whoever
+// runs the server administers every world it hosts.
+func (s *Rektor87Server) syncInheritedAdmins() {
+	if s.parent == nil {
+		return
+	}
+	s.parent.mu.RLock()
+	keys := make([]string, 0, len(s.parent.adminKeys))
+	for k := range s.parent.adminKeys {
+		keys = append(keys, k)
+	}
+	s.parent.mu.RUnlock()
+	s.mu.Lock()
+	for _, k := range keys {
+		s.inheritedAdmins[k] = true
+		s.adminKeys[k] = true
+	}
+	s.mu.Unlock()
+}
+
+// logTag labels log lines from sub-worlds (" [arena]"); empty for the main world.
+func (s *Rektor87Server) logTag() string {
+	if s.worldName == "" {
+		return ""
+	}
+	return " [" + s.worldName + "]"
+}
+
+// statusSnapshot is this world's public status, as served at /status.json.
+func (s *Rektor87Server) statusSnapshot() StatusResponse {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return StatusResponse{
+		ProtoVersion: ProtocolVersion, ServerName: "rektor87", Title: s.worldTitle,
+		Domain: s.domain, WorldURL: s.worldURL, PlacementMode: s.placementMode, PoWBits: int(s.powBits.Load()),
+		Online: len(s.clients), MaxPlayers: s.maxPlayers, Props: len(s.props), HorrorActive: s.effectiveHorrorActiveLocked(time.Now()),
+		MOTD: s.worldMOTD, RadioTitle: s.radioTitle,
+		UptimeSec: int64(time.Since(s.startedAt).Seconds()),
+	}
 }
 
 func (s *Rektor87Server) appendAuditLog(category, actorNick, actorPub, detail string) {
@@ -888,6 +1073,7 @@ func (s *Rektor87Server) watchLoop(ctx context.Context) {
 		case <-ctx.Done():
 			return
 		case <-ticker.C:
+			s.syncInheritedAdmins()
 			s.reloadConfigFiles(false)
 			s.syncHorrorWindowTick()
 			s.scheduledAnnounceTick()
@@ -1075,8 +1261,11 @@ func (s *Rektor87Server) reloadConfigFiles(force bool) {
 						admins[kl] = true
 					}
 				}
+				for k := range s.inheritedAdmins {
+					admins[k] = true
+				}
 				s.adminKeys = admins
-				if len(s.adminKeys) > 0 || len(s.cliAdmins) > 0 {
+				if len(s.adminKeys) > 0 || len(s.cliAdmins) > 0 || s.parent != nil {
 					s.firstAdminClaimed = true
 				} else if _, err := os.Stat(filepath.Join(s.worldDir, ".first_admin_claimed")); err == nil {
 					s.firstAdminClaimed = true
@@ -1421,15 +1610,7 @@ func (s *Rektor87Server) postStatusPing(client *http.Client) {
 	if len(s.announceURLs) == 0 {
 		return
 	}
-	s.mu.RLock()
-	payload := StatusResponse{
-		ProtoVersion: ProtocolVersion, ServerName: "rektor87", Title: s.worldTitle,
-		Domain: s.domain, WorldURL: s.worldURL, PlacementMode: s.placementMode, PoWBits: int(s.powBits.Load()),
-		Online: len(s.clients), MaxPlayers: s.maxPlayers, Props: len(s.props),
-		MOTD: s.worldMOTD, RadioTitle: s.radioTitle,
-		UptimeSec: int64(time.Since(s.startedAt).Seconds()),
-	}
-	s.mu.RUnlock()
+	payload := s.statusSnapshot()
 	body, err := json.Marshal(payload)
 	if err != nil {
 		return
@@ -1503,15 +1684,7 @@ func (s *Rektor87Server) handleStatus(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 		return
 	}
-	s.mu.RLock()
-	resp := StatusResponse{
-		ProtoVersion: ProtocolVersion, ServerName: "rektor87", Title: s.worldTitle,
-		Domain: s.domain, WorldURL: s.worldURL, PlacementMode: s.placementMode, PoWBits: int(s.powBits.Load()),
-		Online: len(s.clients), MaxPlayers: s.maxPlayers, Props: len(s.props), HorrorActive: s.effectiveHorrorActiveLocked(time.Now()),
-		MOTD: s.worldMOTD, RadioTitle: s.radioTitle,
-		UptimeSec: int64(time.Since(s.startedAt).Seconds()),
-	}
-	s.mu.RUnlock()
+	resp := s.statusSnapshot()
 	w.Header().Set("Access-Control-Allow-Origin", "*")
 	w.Header().Set("Content-Type", "application/json; charset=utf-8")
 	w.Header().Set("Cache-Control", "no-store")
@@ -1578,7 +1751,7 @@ func (s *Rektor87Server) handleDirectory(w http.ResponseWriter, r *http.Request)
 			}
 		}
 		// One machine may list a handful of worlds (different ports), not the whole table.
-		accepted := relisting || (len(s.announcedWorlds) < 256 && sameHost < 8)
+		accepted := relisting || (len(s.announcedWorlds) < 256 && sameHost < maxAnnouncedPerHost)
 		if accepted {
 			s.announcedWorlds[wURL] = ping
 		}
@@ -1596,29 +1769,34 @@ func (s *Rektor87Server) handleDirectory(w http.ResponseWriter, r *http.Request)
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 		return
 	}
+	// This world first, then the other worlds hosted by this process, then worlds
+	// that announced themselves. (Snapshots are taken before locking: each takes
+	// its own world's lock.)
 	now := time.Now().Unix()
+	list := []StatusResponse{s.statusSnapshot()}
+	local := map[string]bool{strings.ToLower(strings.TrimSpace(s.worldURL)): true}
+	for _, sib := range s.siblings {
+		list = append(list, sib.statusSnapshot())
+		local[strings.ToLower(strings.TrimSpace(sib.worldURL))] = true
+	}
+	for i := range list {
+		list[i].LastSeenUnix = now
+	}
+	pinned := len(list)
 	s.mu.Lock()
-	list := []StatusResponse{{
-		ProtoVersion: ProtocolVersion, ServerName: "rektor87", Title: s.worldTitle,
-		Domain: s.domain, WorldURL: s.worldURL, PlacementMode: s.placementMode, PoWBits: int(s.powBits.Load()),
-		Online: len(s.clients), MaxPlayers: s.maxPlayers, Props: len(s.props), HorrorActive: s.effectiveHorrorActiveLocked(time.Now()),
-		MOTD: s.worldMOTD, RadioTitle: s.radioTitle,
-		UptimeSec:    int64(time.Since(s.startedAt).Seconds()),
-		LastSeenUnix: now,
-	}}
 	for k, entry := range s.announcedWorlds {
 		if now-entry.LastSeenUnix > 180 {
 			delete(s.announcedWorlds, k)
 			continue
 		}
-		if !strings.EqualFold(strings.TrimSpace(entry.WorldURL), strings.TrimSpace(s.worldURL)) {
+		if !local[strings.ToLower(strings.TrimSpace(entry.WorldURL))] {
 			list = append(list, entry)
 		}
 	}
 	s.mu.Unlock()
 	// Busiest worlds first, then by name, so the list is stable between refreshes.
-	sort.SliceStable(list[1:], func(i, j int) bool {
-		a, b := list[1+i], list[1+j]
+	sort.SliceStable(list[pinned:], func(i, j int) bool {
+		a, b := list[pinned+i], list[pinned+j]
 		if a.Online != b.Online {
 			return a.Online > b.Online
 		}
@@ -1684,7 +1862,7 @@ h1{margin:0 0 6px;font-size:1.45rem;color:#f8fafc}.sub{color:#38bdf8;font-size:0
 <div class="stat"><div class="k">Placement</div><div class="v">%s</div></div>
 <div class="stat"><div class="k">Uptime</div><div class="v">%ds</div></div>
 </div>
-<div class="join-box"><div class="mono">Manifest: <a href="/world.toml">%s</a> &bull; <a href="/status.json">/status.json</a> &bull; <a href="/directory.json">/directory.json</a></div></div>
+<div class="join-box"><div class="mono">Manifest: <a href="world.toml">%s</a> &bull; <a href="status.json">status.json</a> &bull; <a href="directory.json">directory.json</a></div></div>
 <div style="margin-bottom:14px;"><strong>World Radio:</strong> %s</div>
 <div><strong>Active Portals:</strong><ul>%s</ul></div>
 </div></body></html>`,
@@ -2975,7 +3153,7 @@ func (s *Rektor87Server) handleWS(w http.ResponseWriter, r *http.Request) {
 		}
 		cc.enqueueJSON(WireMsg{Type: "CHAT", Nick: "REKTOR87", Channel: "whisper", Text: txt, Timestamp: time.Now().Unix()}, false)
 	}
-	log.Printf("Player joined: %s (%s) [total: %d]", cc.nick, auth.PubKey[:12], total)
+	log.Printf("Player joined%s: %s (%s) [total: %d]", s.logTag(), cc.nick, auth.PubKey[:12], total)
 	s.mu.RLock()
 	annJ := s.announceJoins
 	s.mu.RUnlock()
@@ -3013,7 +3191,7 @@ func (s *Rektor87Server) handleWS(w http.ResponseWriter, r *http.Request) {
 				s.broadcast(auth.PubKey, WireMsg{Type: "PROP_REMOVE", PropID: id}, false)
 			}
 		}
-		log.Printf("Player left: %s (%s)", cc.nick, auth.PubKey[:12])
+		log.Printf("Player left%s: %s (%s)", s.logTag(), cc.nick, auth.PubKey[:12])
 		s.mu.RLock()
 		annL := s.announceJoins
 		s.mu.RUnlock()
@@ -3529,12 +3707,22 @@ func (s *Rektor87Server) handleAdminCommand(cc *ClientConn, cmd string) {
 	case cmd == "/addportal" || strings.HasPrefix(cmd, "/addportal "):
 		fields := strings.Fields(strings.TrimSpace(strings.TrimPrefix(cmd, "/addportal")))
 		if len(fields) == 0 {
-			cc.enqueueJSON(WireMsg{Type: "CHAT", Nick: "REKTOR87", Channel: "whisper", Text: "Usage: /addportal <host:port|url> [portal name]", Timestamp: time.Now().Unix()}, false)
+			cc.enqueueJSON(WireMsg{Type: "CHAT", Nick: "REKTOR87", Channel: "whisper", Text: "Usage: /addportal <host:port|url|world name> [portal name]", Timestamp: time.Now().Unix()}, false)
 			return
 		}
 		pURL, pName := fields[0], ""
 		if len(fields) > 1 {
 			pName = strings.Join(fields[1:], " ")
+		}
+		// "/addportal arena" (or "main") links to another world hosted by this server.
+		for _, sib := range s.siblings {
+			if strings.EqualFold(fields[0], sib.worldName) || (sib.worldName == "" && strings.EqualFold(fields[0], "main")) {
+				pURL = strings.TrimSuffix(strings.TrimPrefix(sib.worldURL, "http://"), "/world.toml")
+				if pName == "" {
+					pName = sib.statusSnapshot().Title
+				}
+				break
+			}
 		}
 		if pName == "" {
 			pName = pURL

@@ -69,6 +69,7 @@ The **first player to connect becomes admin** (saved to `world.toml`; bots are s
 ```
 -addr         listen address (default 0.0.0.0:7777)
 -dir          world folder (default ./rektor87_world, created on first run)
+-worlds       folder of extra worlds, one per subfolder (see Hosting several worlds)
 -domain       public hostname/IP players connect to; set it on public servers (see Security notes)
 -placement    forbid | ephemeral | admin_only | verified_only | persistent
 -admin        comma-separated admin public keys
@@ -103,6 +104,28 @@ The **first player to connect becomes admin** (saved to `world.toml`; bots are s
 Only world assets (`.toml`, `.glb`, `.gltf`, `.bin`, `.lua`, common image and audio types) are served; everything else in the folder stays private. `/status.json` and `/directory.json` are always available.
 
 Other server features: federated ban feeds, automatic prop backups, an idle timeout, rotating announcements, and an optional midnight "horror mode" window (00:00–03:00) — all set under `[rules]` in `world.toml`.
+
+## Hosting several worlds on one server
+
+One server process can host many worlds on the same port. Put each extra world in its own subfolder and point `-worlds` at the parent folder:
+
+```sh
+mkdir -p worlds/arena worlds/shop
+./rektor87-server -dir ./rektor87_world -worlds ./worlds -domain play.example.org
+```
+
+| World | Folder | Address players use |
+| --- | --- | --- |
+| main | `./rektor87_world` | `play.example.org:7777` |
+| arena | `./worlds/arena` | `play.example.org:7777/arena` |
+| shop | `./worlds/shop` | `play.example.org:7777/shop` |
+
+- Each world is fully separate: its own `world.toml`, environment, script, props, bans, players and chat. A new empty subfolder is filled with starter files on the next start.
+- Folder names become the address, so use only `a-z`, `0-9`, `-` and `_`. Adding or removing a world needs a server restart.
+- Admins of the main world are admins in every world. Only the main world gives admin to its first visitor.
+- All worlds show up in the `Tab` world list automatically, and each one announces itself when `-announce` is set.
+- Link worlds with portals: stand where the portal should be and type `/addportal arena` (or `/addportal main`).
+- The server console controls the main world; use in-game admin commands for the others.
 
 ## Public world list
 
