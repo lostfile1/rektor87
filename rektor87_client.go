@@ -2105,12 +2105,14 @@ func newLuaWorldEnv(scriptBody string, notifyFn func(string)) *LuaWorldEnv {
 	if strings.TrimSpace(scriptBody) == "" {
 		return nil
 	}
+	// world.lua is downloaded from whatever server the player joins, so it runs in a
+	// sandbox: no package/io/os libraries, capped memory-hungry helpers, and a time
+	// budget per call so a hostile or buggy script can't freeze the client.
 	L := lua.NewState(lua.Options{SkipOpenLibs: true})
 	for _, pair := range []struct {
 		n string
 		f lua.LGFunction
 	}{
-		{lua.LoadLibName, lua.OpenPackage},
 		{lua.BaseLibName, lua.OpenBase},
 		{lua.TabLibName, lua.OpenTable},
 		{lua.StringLibName, lua.OpenString},
@@ -2121,8 +2123,22 @@ func newLuaWorldEnv(scriptBody string, notifyFn func(string)) *LuaWorldEnv {
 			return nil
 		}
 	}
-	for _, bad := range []string{"dofile", "loadfile", "load", "loadstring", "require"} {
+	for _, bad := range []string{"dofile", "loadfile", "load", "loadstring", "require", "module", "package", "newproxy", "collectgarbage"} {
 		L.SetGlobal(bad, lua.LNil)
+	}
+	if strTbl, ok := L.GetGlobal("string").(*lua.LTable); ok {
+		L.SetField(strTbl, "rep", L.NewFunction(func(ls *lua.LState) int {
+			str, n := ls.CheckString(1), ls.CheckInt(2)
+			if n <= 0 || str == "" {
+				ls.Push(lua.LString(""))
+				return 1
+			}
+			if n > luaMaxStringBytes/len(str) {
+				ls.RaiseError("string.rep result too large")
+			}
+			ls.Push(lua.LString(strings.Repeat(str, n)))
+			return 1
+		}))
 	}
 	env := &LuaWorldEnv{L: L, notifyFn: notifyFn}
 	worldTbl := L.NewTable()
@@ -2201,12 +2217,49 @@ func newLuaWorldEnv(scriptBody string, notifyFn func(string)) *LuaWorldEnv {
 		return 3
 	}))
 	L.SetGlobal("world", worldTbl)
-	if err := L.DoString(scriptBody); err != nil {
+	loadCtx, cancelLoad := context.WithTimeout(context.Background(), luaLoadBudget)
+	defer cancelLoad()
+	L.SetContext(loadCtx)
+	err := L.DoString(scriptBody)
+	L.RemoveContext()
+	if err != nil {
 		log.Printf("world.lua load error: %v", err)
 		L.Close()
 		return nil
 	}
 	return env
+}
+
+const (
+	luaLoadBudget     = 500 * time.Millisecond // top-level script body
+	luaCallBudget     = 100 * time.Millisecond // each on_tick / on_chat / on_interact call
+	luaMaxStringBytes = 1 << 20
+)
+
+// callHook runs a global Lua callback under the per-call time budget. A script that
+// errors or overruns is shut down (the world keeps working without it).
+func (e *LuaWorldEnv) callHook(name string, args ...lua.LValue) {
+	if e == nil || e.L == nil {
+		return
+	}
+	fn := e.L.GetGlobal(name)
+	if fn.Type() != lua.LTFunction {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), luaCallBudget)
+	defer cancel()
+	e.L.SetContext(ctx)
+	err := e.L.CallByParam(lua.P{Fn: fn, NRet: 0, Protect: true}, args...)
+	if e.L != nil {
+		e.L.RemoveContext()
+	}
+	if err != nil {
+		log.Printf("world.lua %s error (script disabled): %v", name, err)
+		if e.notifyFn != nil {
+			e.notifyFn("[WORLD]: world.lua stopped after an error in " + name)
+		}
+		e.Close()
+	}
 }
 
 func (e *LuaWorldEnv) Tick(dt float32, pPos, sPos rl.Vector3, peers int, props map[string]WorldProp) {
@@ -2217,39 +2270,15 @@ func (e *LuaWorldEnv) Tick(dt float32, pPos, sPos rl.Vector3, peers int, props m
 	e.spawnPos = sPos
 	e.peerCount = peers
 	e.props = props
-	fn := e.L.GetGlobal("on_tick")
-	if fn.Type() == lua.LTFunction {
-		if err := e.L.CallByParam(lua.P{Fn: fn, NRet: 0, Protect: true}, lua.LNumber(dt)); err != nil {
-			log.Printf("world.lua on_tick error: %v", err)
-			e.Close()
-		}
-	}
+	e.callHook("on_tick", lua.LNumber(dt))
 }
 
 func (e *LuaWorldEnv) OnInteract(propID, actorTag string) {
-	if e == nil || e.L == nil {
-		return
-	}
-	fn := e.L.GetGlobal("on_interact")
-	if fn.Type() == lua.LTFunction {
-		if err := e.L.CallByParam(lua.P{Fn: fn, NRet: 0, Protect: true}, lua.LString(propID), lua.LString(actorTag)); err != nil {
-			log.Printf("world.lua on_interact error: %v", err)
-			e.Close()
-		}
-	}
+	e.callHook("on_interact", lua.LString(propID), lua.LString(actorTag))
 }
 
 func (e *LuaWorldEnv) OnChat(sender, text string) {
-	if e == nil || e.L == nil {
-		return
-	}
-	fn := e.L.GetGlobal("on_chat")
-	if fn.Type() == lua.LTFunction {
-		if err := e.L.CallByParam(lua.P{Fn: fn, NRet: 0, Protect: true}, lua.LString(sender), lua.LString(text)); err != nil {
-			log.Printf("world.lua on_chat error: %v", err)
-			e.Close()
-		}
-	}
+	e.callHook("on_chat", lua.LString(sender), lua.LString(text))
 }
 
 func (e *LuaWorldEnv) Close() {

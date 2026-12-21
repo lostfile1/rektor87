@@ -2052,7 +2052,7 @@ func main() {
 		auth := NPCWireMsg{
 			Type:         "AUTH",
 			ProtoVersion: NPCProtoVersion,
-			Capabilities: []string{"3d_glb", "props"},
+			Capabilities: []string{"3d_glb", "props", "npc"},
 			Nonce:        ch.Nonce,
 			PowNonce:     powCounter,
 			Timestamp:    ch.Timestamp,

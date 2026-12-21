@@ -23,7 +23,10 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"path"
 	"path/filepath"
+	"regexp"
+	"sort"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -47,6 +50,7 @@ const (
 	PongWait               = 60 * time.Second
 	WriteWait              = 5 * time.Second
 	OutboundQueueSize      = 128
+	MaxVoiceFramesPerSec   = 120
 )
 
 func checkPoWTarget(nonce, pubHex string, counter uint64, bits int) bool {
@@ -247,7 +251,9 @@ type ClientConn struct {
 	lastReqAssetAt time.Time
 	msgWindowStart time.Time
 	msgWindowCount int
-	lastActiveAt   time.Time
+	voiceWinStart  time.Time
+	voiceWinCount  int
+	lastActiveNano atomic.Int64 // unix nanos; read by the idle-timeout ticker
 }
 
 func newClientConn(conn *websocket.Conn) *ClientConn {
@@ -324,12 +330,14 @@ var upgrader = websocket.Upgrader{
 type AssetAssembler struct {
 	FromPub   string
 	Total     int
+	Bytes     int
 	Chunks    map[int][]byte
 	CreatedAt time.Time
 }
 
 type Rektor87Server struct {
 	domain            string
+	domainExplicit    bool // -domain was given: logins must be signed for exactly that name
 	worldDir          string
 	auditMu           sync.Mutex
 	serveHTTP         bool
@@ -394,7 +402,7 @@ func main() {
 	domain := flag.String("domain", "", "Public domain or IP bound to Ed25519 challenges (auto-detected from -addr if empty)")
 	worldDir := flag.String("dir", "./rektor87_world", "World folder to initialize, serve, and persist")
 	serveHTTP := flag.Bool("http", true, "Serve world files, /status.json, and /directory.json on the dedicated server")
-	placement := flag.String("placement", "ephemeral", "Prop placement mode: forbid | ephemeral | admin_only | persistent")
+	placement := flag.String("placement", "ephemeral", "Prop placement mode: forbid | ephemeral | admin_only | verified_only | persistent")
 	trustProxy := flag.Bool("trust-proxy", false, "Trust X-Real-IP / X-Forwarded-For headers from a local proxy")
 	announceFlag := flag.String("announce", "", "Optional directory HTTP(S) URL to POST status pings every 60s")
 	adminFlag := flag.String("admin", "", "Comma-separated 64-char hex Ed25519 admin public keys")
@@ -412,13 +420,12 @@ func main() {
 
 	log.SetFlags(log.Ldate | log.Ltime | log.Lmicroseconds)
 
-	switch *placement {
-	case "forbid", "ephemeral", "admin_only", "persistent":
-	default:
-		log.Fatalf("invalid -placement %q (expected forbid, ephemeral, admin_only, or persistent)", *placement)
+	if !isValidPlacementMode(*placement) {
+		log.Fatalf("invalid -placement %q (expected forbid, ephemeral, admin_only, verified_only, or persistent)", *placement)
 	}
 
 	resolvedDomain := strings.TrimSpace(*domain)
+	domainExplicit := resolvedDomain != ""
 	if resolvedDomain == "" {
 		host := *addr
 		if idx := strings.LastIndex(host, ":"); idx != -1 {
@@ -479,6 +486,7 @@ func main() {
 
 	srv := &Rektor87Server{
 		domain:            resolvedDomain,
+		domainExplicit:    domainExplicit,
 		worldDir:          *worldDir,
 		serveHTTP:         *serveHTTP,
 		ipHandshakeAt:     make(map[string][]time.Time),
@@ -515,8 +523,17 @@ func main() {
 	srv.powBits.Store(int32(clampedPoW))
 	srv.reloadConfigFiles(true)
 
-	if *placement == "persistent" || *placement == "admin_only" {
+	// Use the effective mode (world.toml may override the flag default), otherwise a
+	// world switched to persistent via /setplacement would start empty and then
+	// overwrite world_props.json on the first change.
+	if isPersistentPlacement(srv.placementMode) {
 		srv.loadPersistentProps()
+	}
+	if !domainExplicit {
+		log.Printf("NOTE: -domain not set — logins are accepted for any host name. On a public server pass -domain <your hostname or IP>.")
+	}
+	if len(srv.adminKeys) == 0 && !srv.firstAdminClaimed {
+		log.Printf("WARNING: no admins configured — the FIRST player to connect becomes admin. Pass -admin <pubkey> to pin one instead.")
 	}
 
 	bgCtx, bgCancel := context.WithCancel(context.Background())
@@ -540,7 +557,7 @@ func main() {
 	log.Printf(" |  _ <| |___| . \\  | || |_| |  _ < > _ < / /  ")
 	log.Printf(" |_| \\_\\_____|_|\\_\\ |_| \\___/|_| \\_\\___//_/   ")
 	log.Printf("rektor87 dedicated server v%d listening on %s (domain=%s, placement=%s, pow_bits=%d)",
-		ProtocolVersion, *addr, resolvedDomain, *placement, srv.powBits.Load())
+		ProtocolVersion, *addr, resolvedDomain, srv.currentPlacement(), srv.powBits.Load())
 	log.Printf("World folder : %s (log=%s, verbose=%v)", *worldDir, logPath, *verboseFlag)
 	if *serveHTTP {
 		log.Printf("World URL    : %s", joinURL)
@@ -574,7 +591,7 @@ func main() {
 	log.Printf("Shutting down rektor87 dedicated server...")
 	srv.broadcast("", WireMsg{Type: "CHAT", Nick: "REKTOR87", Channel: "global", Text: "Server shutting down — saving world state...", Timestamp: time.Now().Unix()}, false)
 	srv.mu.Lock()
-	if (srv.placementMode == "persistent" || srv.placementMode == "admin_only") && len(srv.props) > 0 {
+	if isPersistentPlacement(srv.placementMode) && len(srv.props) > 0 {
 		if fname, err := srv.backupPersistentPropsLocked(); err == nil {
 			log.Printf("Saved shutdown prop backup: backups/%s", fname)
 		}
@@ -634,8 +651,8 @@ func (s *Rektor87Server) stdinAdminLoop() {
 			s.mu.RUnlock()
 		case strings.HasPrefix(line, "setplacement "):
 			pmArg := strings.ToLower(strings.TrimSpace(strings.TrimPrefix(line, "setplacement ")))
-			if pmArg != "forbid" && pmArg != "ephemeral" && pmArg != "admin_only" && pmArg != "verified_only" && pmArg != "persistent" {
-				log.Printf("Invalid placement mode %q (expected forbid, ephemeral, admin_only, or persistent)", pmArg)
+			if !isValidPlacementMode(pmArg) {
+				log.Printf("Invalid placement mode %q (expected forbid, ephemeral, admin_only, verified_only, or persistent)", pmArg)
 			} else {
 				s.mu.Lock()
 				err := s.updateWorldPlacementLocked(pmArg)
@@ -1007,7 +1024,11 @@ func (s *Rektor87Server) reloadConfigFiles(force bool) {
 		s.tomlModTime = tMod
 		var wc WorldConfigTOML
 		if raw, err := os.ReadFile(tomlPath); err == nil {
-			if _, err := toml.Decode(string(raw), &wc); err == nil {
+			_, decErr := toml.Decode(string(raw), &wc)
+			if decErr != nil {
+				log.Printf("WARNING: world.toml has a syntax error, keeping the previous settings: %v", decErr)
+			}
+			if decErr == nil {
 				if strings.TrimSpace(wc.World.Title) != "" {
 					s.worldTitle = strings.TrimSpace(wc.World.Title)
 				}
@@ -1055,7 +1076,7 @@ func (s *Rektor87Server) reloadConfigFiles(force bool) {
 					s.firstAdminClaimed = true
 				}
 				if !s.placementExplicit {
-					if pm := strings.ToLower(strings.TrimSpace(wc.Rules.PlacementMode)); pm == "forbid" || pm == "ephemeral" || pm == "admin_only" || pm == "verified_only" || pm == "persistent" {
+					if pm := strings.ToLower(strings.TrimSpace(wc.Rules.PlacementMode)); isValidPlacementMode(pm) {
 						s.placementMode = pm
 					}
 				}
@@ -1429,8 +1450,18 @@ func (s *Rektor87Server) handleDirectory(w http.ResponseWriter, r *http.Request)
 		if ping.Title == "" {
 			ping.Title = "Untitled World"
 		}
+		wURL = sanitizeControlChars(wURL, 256)
+		ping.WorldURL = wURL
 		ping.Domain = sanitizeControlChars(ping.Domain, 64)
 		ping.PlacementMode = sanitizeControlChars(ping.PlacementMode, 24)
+		ping.MOTD = sanitizeControlChars(ping.MOTD, 240)
+		ping.RadioTitle = sanitizeControlChars(ping.RadioTitle, 48)
+		if ping.MaxPlayers < 0 {
+			ping.MaxPlayers = 0
+		}
+		if ping.UptimeSec < 0 {
+			ping.UptimeSec = 0
+		}
 		if ping.Online < 0 {
 			ping.Online = 0
 		}
@@ -1571,24 +1602,52 @@ func (s *Rektor87Server) handleRoot(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 		return
 	}
-	cleanPath := filepath.Clean("/" + r.URL.Path)
-	base := filepath.Base(cleanPath)
-	if strings.HasPrefix(cleanPath, "/prop_cache") || base == "bans.txt" || base == "banned_ips.txt" || base == "banned_hwids.txt" || base == "blocked_items.txt" || base == "builders.txt" || base == "world_props.json" || strings.HasPrefix(base, ".") {
-		http.NotFound(w, r)
-		return
-	}
-	w.Header().Set("Access-Control-Allow-Origin", "*")
+	cleanPath := path.Clean("/" + r.URL.Path)
 	if cleanPath == "/" {
 		cleanPath = "/world.toml"
+	}
+	if !isPublicWorldPath(cleanPath) {
+		http.NotFound(w, r)
+		return
 	}
 	absWorld, errAbs := filepath.Abs(s.worldDir)
 	targetPath := filepath.Join(s.worldDir, filepath.FromSlash(cleanPath))
 	absTarget, errT := filepath.Abs(targetPath)
-	if errAbs != nil || errT != nil || (absTarget != absWorld && !strings.HasPrefix(absTarget, absWorld+string(filepath.Separator))) {
+	if errAbs != nil || errT != nil || !strings.HasPrefix(absTarget, absWorld+string(filepath.Separator)) {
 		http.NotFound(w, r)
 		return
 	}
+	// Regular files only: no directory listings, no following a symlink out of the world folder.
+	if st, err := os.Lstat(absTarget); err != nil || !st.Mode().IsRegular() {
+		http.NotFound(w, r)
+		return
+	}
+	w.Header().Set("Access-Control-Allow-Origin", "*")
+	w.Header().Set("X-Content-Type-Options", "nosniff")
 	http.ServeFile(w, r, absTarget)
+}
+
+// publicWorldExts is the allowlist of file types the world folder serves over HTTP.
+// Everything else in the folder (logs with player IPs, ban lists, prop backups,
+// the prop cache, temp files) stays private.
+var publicWorldExts = map[string]bool{
+	".toml": true, ".glb": true, ".gltf": true, ".bin": true, ".lua": true,
+	".png": true, ".jpg": true, ".jpeg": true, ".webp": true, ".ktx2": true,
+	".ogg": true, ".mp3": true, ".wav": true, ".flac": true,
+}
+
+func isPublicWorldPath(cleanPath string) bool {
+	segs := strings.Split(strings.TrimPrefix(cleanPath, "/"), "/")
+	for i, seg := range segs {
+		lower := strings.ToLower(seg)
+		if seg == "" || strings.HasPrefix(seg, ".") {
+			return false
+		}
+		if i < len(segs)-1 && (lower == "prop_cache" || lower == "backups") {
+			return false
+		}
+	}
+	return publicWorldExts[strings.ToLower(path.Ext(segs[len(segs)-1]))]
 }
 
 func (s *Rektor87Server) propCachePath(hash string) string {
@@ -1632,6 +1691,13 @@ func (s *Rektor87Server) propCacheDiskUsage() int64 {
 func (s *Rektor87Server) pruneStaleAssemblies() {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	// The per-IP handshake history is only needed for the 10s rate-limit window.
+	now := time.Now()
+	for ip, stamps := range s.ipHandshakeAt {
+		if len(stamps) == 0 || now.Sub(stamps[len(stamps)-1]) > 10*time.Second {
+			delete(s.ipHandshakeAt, ip)
+		}
+	}
 	for h, asm := range s.propAssemblies {
 		if time.Since(asm.CreatedAt) > 30*time.Second {
 			delete(s.propAssemblies, h)
@@ -1662,7 +1728,7 @@ func (s *Rektor87Server) gcUnusedCachedPropsLocked() {
 }
 
 func (s *Rektor87Server) requestPropCacheFromClient(cc *ClientConn, pubKey, hash string) {
-	if s.placementMode != "persistent" && s.placementMode != "admin_only" && s.placementMode != "verified_only" {
+	if !isPersistentPlacement(s.currentPlacement()) {
 		return
 	}
 	hLower := strings.ToLower(hash)
@@ -1695,6 +1761,18 @@ func (s *Rektor87Server) handleCacheChunk(senderPub string, msg WireMsg) bool {
 	}
 	raw, err := base64.StdEncoding.DecodeString(msg.Data)
 	if err != nil {
+		s.mu.Unlock()
+		return true
+	}
+	// Bound memory while assembling: reject out-of-range sequence numbers and abort
+	// as soon as the upload exceeds the per-prop cap (not only once it is complete).
+	if msg.Seq >= asm.Total {
+		s.mu.Unlock()
+		return true
+	}
+	asm.Bytes += len(raw) - len(asm.Chunks[msg.Seq])
+	if asm.Bytes > MaxCachedPropBytes {
+		delete(s.propAssemblies, hLower)
 		s.mu.Unlock()
 		return true
 	}
@@ -1769,12 +1847,30 @@ func (s *Rektor87Server) loadPersistentProps() {
 	}
 	var list []WireMsg
 	if json.Unmarshal(b, &list) == nil {
+		restored := 0
 		for _, pr := range list {
-			if pr.PropID != "" && !s.blockedItems[strings.ToLower(pr.Hash)] && !s.blockedItems[pr.Hash] {
-				s.props[pr.PropID] = pr
+			hLower := strings.ToLower(strings.TrimSpace(pr.Hash))
+			if pr.PropID == "" || !isValidHex64(hLower) || !finiteVec3(pr.Pos) || s.blockedItems[hLower] {
+				continue
 			}
+			if strings.HasPrefix(pr.PropID, "baked_") {
+				continue // baked props come from world.toml [[props]], not from the save file
+			}
+			pr.Type, pr.Hash = "PROP_SPAWN", hLower
+			pr.PubKey = strings.ToLower(strings.TrimSpace(pr.PubKey))
+			pr.Text = sanitizeControlChars(pr.Text, 80)
+			if math.IsNaN(float64(pr.Scale)) || math.IsInf(float64(pr.Scale), 0) || pr.Scale <= 0 {
+				pr.Scale = 1.0
+			}
+			s.props[pr.PropID] = pr
+			restored++
 		}
-		log.Printf("Restored %d persistent props", len(s.props))
+		log.Printf("Restored %d persistent props", restored)
+	} else {
+		// Keep the unreadable file around instead of silently overwriting it on the next save.
+		bad := s.persistentPropsPath() + ".corrupt"
+		_ = os.Rename(s.persistentPropsPath(), bad)
+		log.Printf("WARNING: world_props.json is not valid JSON; moved it to %s and starting with no saved props", bad)
 	}
 }
 
@@ -1903,7 +1999,7 @@ func (s *Rektor87Server) idleTimeoutTick() {
 		if s.adminKeys[strings.ToLower(pub)] {
 			continue
 		}
-		if !cc.lastActiveAt.IsZero() && time.Since(cc.lastActiveAt) > cutoff {
+		if last := cc.lastActiveNano.Load(); last != 0 && time.Since(time.Unix(0, last)) > cutoff {
 			toKick = append(toKick, cc)
 		}
 	}
@@ -1917,7 +2013,7 @@ func (s *Rektor87Server) idleTimeoutTick() {
 func (s *Rektor87Server) autoBackupTick() {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.placementMode != "persistent" && s.placementMode != "admin_only" && s.placementMode != "verified_only" {
+	if !isPersistentPlacement(s.placementMode) {
 		return
 	}
 	intervalMin := s.backupIntervalMin
@@ -1947,6 +2043,113 @@ func (s *Rektor87Server) autoBackupTick() {
 	}
 }
 
+// tomlHeaderRe matches a table header line: "[rules]" or "[[portals]]", with an
+// optional trailing comment. Array values such as "[1, 2]," never match.
+var tomlHeaderRe = regexp.MustCompile(`^\[\[?\s*[A-Za-z0-9_."'\-]+\s*\]\]?\s*(#.*)?$`)
+
+func isTOMLHeader(trimmed string) bool {
+	return tomlHeaderRe.MatchString(trimmed)
+}
+
+// tomlLineKey returns the bare key of a "key = value" line, or "".
+func tomlLineKey(trimmed string) string {
+	if trimmed == "" || strings.HasPrefix(trimmed, "#") {
+		return ""
+	}
+	idx := strings.Index(trimmed, "=")
+	if idx <= 0 {
+		return ""
+	}
+	return strings.TrimSpace(trimmed[:idx])
+}
+
+// tomlBracketDepth counts unbalanced '[' outside of quoted strings, so a value that
+// spans several lines (admins = [ ... ]) can be replaced as one unit.
+func tomlBracketDepth(line string) int {
+	depth := 0
+	var quote byte
+	for i := 0; i < len(line); i++ {
+		c := line[i]
+		switch {
+		case quote != 0:
+			if c == '\\' && quote == '"' {
+				i++
+			} else if c == quote {
+				quote = 0
+			}
+		case c == '"' || c == '\'':
+			quote = c
+		case c == '#':
+			return depth
+		case c == '[':
+			depth++
+		case c == ']':
+			depth--
+		}
+	}
+	return depth
+}
+
+// setTOMLKey replaces "key = ..." inside [section], or inserts it at the end of that
+// section, or appends a new [section]. Other lines and comments are left untouched.
+func setTOMLKey(lines []string, section, key, formattedLine string) []string {
+	header := "[" + section + "]"
+	secStart, secEnd := -1, -1
+	for i, line := range lines {
+		trimmed := strings.TrimSpace(line)
+		if isTOMLHeader(trimmed) {
+			if secStart != -1 && secEnd == -1 {
+				secEnd = i
+				break
+			}
+			if cut := strings.Index(trimmed, "#"); cut > 0 {
+				trimmed = strings.TrimSpace(trimmed[:cut])
+			}
+			if trimmed == header {
+				secStart = i
+			}
+		}
+	}
+	if secStart == -1 {
+		for len(lines) > 0 && strings.TrimSpace(lines[len(lines)-1]) == "" {
+			lines = lines[:len(lines)-1]
+		}
+		return append(lines, "", header, formattedLine, "")
+	}
+	if secEnd == -1 {
+		secEnd = len(lines)
+	}
+	for i := secStart + 1; i < secEnd; i++ {
+		if tomlLineKey(strings.TrimSpace(lines[i])) != key {
+			continue
+		}
+		last := i
+		for depth := tomlBracketDepth(lines[i]); depth > 0 && last+1 < secEnd; {
+			last++
+			depth += tomlBracketDepth(lines[last])
+		}
+		out := append([]string(nil), lines[:i]...)
+		out = append(out, formattedLine)
+		return append(out, lines[last+1:]...)
+	}
+	insertAt := secEnd
+	for insertAt > secStart+1 && strings.TrimSpace(lines[insertAt-1]) == "" {
+		insertAt--
+	}
+	out := append([]string(nil), lines[:insertAt]...)
+	out = append(out, formattedLine)
+	return append(out, lines[insertAt:]...)
+}
+
+// writeFileAtomic writes via a temp file + rename so a crash can't leave a half-written file.
+func writeFileAtomic(path string, data []byte) error {
+	tmpPath := path + ".tmp"
+	if err := os.WriteFile(tmpPath, data, 0644); err != nil {
+		return err
+	}
+	return os.Rename(tmpPath, path)
+}
+
 func (s *Rektor87Server) updateWorldTOMLKeyLocked(section, key, formattedLine string) error {
 	tomlPath := filepath.Join(s.worldDir, "world.toml")
 	raw, err := os.ReadFile(tomlPath)
@@ -1954,38 +2157,8 @@ func (s *Rektor87Server) updateWorldTOMLKeyLocked(section, key, formattedLine st
 		return err
 	}
 	lines := strings.Split(strings.ReplaceAll(string(raw), "\r\n", "\n"), "\n")
-	replaced := false
-	inSec := false
-	secEndIdx := -1
-	for i, line := range lines {
-		trimmed := strings.TrimSpace(line)
-		if strings.HasPrefix(trimmed, "[") && strings.HasSuffix(trimmed, "]") && !strings.HasPrefix(trimmed, "[[") {
-			if inSec && secEndIdx == -1 {
-				secEndIdx = i
-			}
-			inSec = (trimmed == "["+section+"]")
-			continue
-		}
-		if inSec && strings.HasPrefix(trimmed, key) && strings.Contains(trimmed, "=") {
-			lines[i] = formattedLine
-			replaced = true
-			break
-		}
-	}
-	if !replaced {
-		if secEndIdx > 0 {
-			lines = append(lines[:secEndIdx], append([]string{formattedLine}, lines[secEndIdx:]...)...)
-		} else if inSec {
-			lines = append(lines, formattedLine)
-		} else {
-			lines = append(lines, "", "["+section+"]", formattedLine)
-		}
-	}
-	tmpPath := tomlPath + ".tmp"
-	if err := os.WriteFile(tmpPath, []byte(strings.Join(lines, "\n")), 0644); err != nil {
-		return err
-	}
-	if err := os.Rename(tmpPath, tomlPath); err != nil {
+	lines = setTOMLKey(lines, section, key, formattedLine)
+	if err := writeFileAtomic(tomlPath, []byte(strings.Join(lines, "\n"))); err != nil {
 		return err
 	}
 	s.tomlModTime = fileModTime(tomlPath)
@@ -2003,7 +2176,7 @@ func (s *Rektor87Server) updateWorldPlacementLocked(mode string) error {
 }
 
 func (s *Rektor87Server) savePersistentPropsLocked() {
-	if s.placementMode != "persistent" && s.placementMode != "admin_only" && s.placementMode != "verified_only" {
+	if !isPersistentPlacement(s.placementMode) {
 		return
 	}
 	list := make([]WireMsg, 0, len(s.props))
@@ -2034,66 +2207,18 @@ func (s *Rektor87Server) addAdminKeyLocked(pubHex string) error {
 	}
 	s.firstAdminClaimed = true
 	s.adminKeys[pubHex] = true
-	tomlPath := filepath.Join(s.worldDir, "world.toml")
-	raw, err := os.ReadFile(tomlPath)
-	if err != nil {
-		return err
-	}
 	keys := make([]string, 0, len(s.adminKeys))
 	for k := range s.adminKeys {
 		if isValidHex64(k) {
 			keys = append(keys, k)
 		}
 	}
-	for i := 0; i < len(keys); i++ {
-		for j := i + 1; j < len(keys); j++ {
-			if keys[j] < keys[i] {
-				keys[i], keys[j] = keys[j], keys[i]
-			}
-		}
-	}
+	sort.Strings(keys)
 	quoted := make([]string, len(keys))
 	for i, k := range keys {
 		quoted[i] = fmt.Sprintf("%q", k)
 	}
-	adminLine := "admins = [" + strings.Join(quoted, ", ") + "]"
-	lines := strings.Split(strings.ReplaceAll(string(raw), "\r\n", "\n"), "\n")
-	replaced := false
-	inRules := false
-	rulesEndIdx := -1
-	for i, line := range lines {
-		trimmed := strings.TrimSpace(line)
-		if strings.HasPrefix(trimmed, "[") && strings.HasSuffix(trimmed, "]") && !strings.HasPrefix(trimmed, "[[") {
-			if inRules && rulesEndIdx == -1 {
-				rulesEndIdx = i
-			}
-			inRules = (trimmed == "[rules]")
-			continue
-		}
-		if inRules && strings.HasPrefix(trimmed, "admins") && strings.Contains(trimmed, "=") {
-			lines[i] = adminLine
-			replaced = true
-			break
-		}
-	}
-	if !replaced {
-		if rulesEndIdx > 0 {
-			lines = append(lines[:rulesEndIdx], append([]string{adminLine}, lines[rulesEndIdx:]...)...)
-		} else if inRules {
-			lines = append(lines, adminLine)
-		} else {
-			lines = append(lines, "", "[rules]", adminLine)
-		}
-	}
-	tmpPath := tomlPath + ".tmp"
-	if err := os.WriteFile(tmpPath, []byte(strings.Join(lines, "\n")), 0644); err != nil {
-		return err
-	}
-	if err := os.Rename(tmpPath, tomlPath); err != nil {
-		return err
-	}
-	s.tomlModTime = fileModTime(tomlPath)
-	return nil
+	return s.updateWorldTOMLKeyLocked("rules", "admins", "admins = ["+strings.Join(quoted, ", ")+"]")
 }
 
 func (s *Rektor87Server) updateWorldEnvLocked(envFile string) error {
@@ -2106,49 +2231,7 @@ func (s *Rektor87Server) updateWorldEnvLocked(envFile string) error {
 	if err != nil || st.IsDir() || st.Size() < 20 {
 		return fmt.Errorf("file %s not found in world directory", clean)
 	}
-	tomlPath := filepath.Join(s.worldDir, "world.toml")
-	raw, err := os.ReadFile(tomlPath)
-	if err != nil {
-		return err
-	}
-	envLine := fmt.Sprintf("environment = %q", clean)
-	lines := strings.Split(strings.ReplaceAll(string(raw), "\r\n", "\n"), "\n")
-	replaced := false
-	inAssets := false
-	assetsEndIdx := -1
-	for i, line := range lines {
-		trimmed := strings.TrimSpace(line)
-		if strings.HasPrefix(trimmed, "[") && strings.HasSuffix(trimmed, "]") && !strings.HasPrefix(trimmed, "[[") {
-			if inAssets && assetsEndIdx == -1 {
-				assetsEndIdx = i
-			}
-			inAssets = (trimmed == "[assets]")
-			continue
-		}
-		if inAssets && strings.HasPrefix(trimmed, "environment") && !strings.HasPrefix(trimmed, "environment_") && strings.Contains(trimmed, "=") {
-			lines[i] = envLine
-			replaced = true
-			break
-		}
-	}
-	if !replaced {
-		if assetsEndIdx > 0 {
-			lines = append(lines[:assetsEndIdx], append([]string{envLine}, lines[assetsEndIdx:]...)...)
-		} else if inAssets {
-			lines = append(lines, envLine)
-		} else {
-			lines = append(lines, "", "[assets]", envLine)
-		}
-	}
-	tmpPath := tomlPath + ".tmp"
-	if err := os.WriteFile(tmpPath, []byte(strings.Join(lines, "\n")), 0644); err != nil {
-		return err
-	}
-	if err := os.Rename(tmpPath, tomlPath); err != nil {
-		return err
-	}
-	s.tomlModTime = fileModTime(tomlPath)
-	return nil
+	return s.updateWorldTOMLKeyLocked("assets", "environment", fmt.Sprintf("environment = %q", clean))
 }
 
 func (s *Rektor87Server) updateWorldSpawnLocked(pos []float32) error {
@@ -2156,49 +2239,7 @@ func (s *Rektor87Server) updateWorldSpawnLocked(pos []float32) error {
 		return errors.New("invalid spawn coordinates")
 	}
 	s.worldSpawn = []float32{pos[0], pos[1], pos[2]}
-	tomlPath := filepath.Join(s.worldDir, "world.toml")
-	raw, err := os.ReadFile(tomlPath)
-	if err != nil {
-		return err
-	}
-	spawnLine := fmt.Sprintf("spawn = [%.2f, %.2f, %.2f]", pos[0], pos[1], pos[2])
-	lines := strings.Split(strings.ReplaceAll(string(raw), "\r\n", "\n"), "\n")
-	replaced := false
-	inWorld := false
-	worldEndIdx := -1
-	for i, line := range lines {
-		trimmed := strings.TrimSpace(line)
-		if strings.HasPrefix(trimmed, "[") && strings.HasSuffix(trimmed, "]") {
-			if inWorld && worldEndIdx == -1 {
-				worldEndIdx = i
-			}
-			inWorld = (trimmed == "[world]")
-			continue
-		}
-		if inWorld && strings.HasPrefix(trimmed, "spawn") && strings.Contains(trimmed, "=") {
-			lines[i] = spawnLine
-			replaced = true
-			break
-		}
-	}
-	if !replaced {
-		if worldEndIdx > 0 {
-			lines = append(lines[:worldEndIdx], append([]string{spawnLine}, lines[worldEndIdx:]...)...)
-		} else if inWorld {
-			lines = append(lines, spawnLine)
-		} else {
-			lines = append(lines, "", "[world]", spawnLine)
-		}
-	}
-	tmpPath := tomlPath + ".tmp"
-	if err := os.WriteFile(tmpPath, []byte(strings.Join(lines, "\n")), 0644); err != nil {
-		return err
-	}
-	if err := os.Rename(tmpPath, tomlPath); err != nil {
-		return err
-	}
-	s.tomlModTime = fileModTime(tomlPath)
-	return nil
+	return s.updateWorldTOMLKeyLocked("world", "spawn", fmt.Sprintf("spawn = [%.2f, %.2f, %.2f]", pos[0], pos[1], pos[2]))
 }
 
 func (s *Rektor87Server) updateWorldPortalsLocked(portals []WorldPortal) error {
@@ -2280,7 +2321,7 @@ func (s *Rektor87Server) updateWorldBanFeedsLocked() error {
 	}
 	for _, line := range lines {
 		trimmed := strings.TrimSpace(line)
-		if strings.HasPrefix(trimmed, "[") && strings.HasSuffix(trimmed, "]") && !strings.HasPrefix(trimmed, "[[") {
+		if isTOMLHeader(trimmed) {
 			if inRules {
 				flushRules()
 			}
@@ -2522,6 +2563,52 @@ func isValidHex64(s string) bool {
 	return true
 }
 
+func isValidPlacementMode(m string) bool {
+	switch m {
+	case "forbid", "ephemeral", "admin_only", "verified_only", "persistent":
+		return true
+	}
+	return false
+}
+
+// isPersistentPlacement reports whether props survive restarts in this mode.
+func isPersistentPlacement(m string) bool {
+	return m == "persistent" || m == "admin_only" || m == "verified_only"
+}
+
+func (s *Rektor87Server) currentPlacement() string {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.placementMode
+}
+
+// isValidPropID accepts the IDs clients generate (hex) plus a few safe separators.
+// Anything else is rejected so IDs can be logged and persisted verbatim.
+func isValidPropID(id string) bool {
+	if id == "" || len(id) > 64 {
+		return false
+	}
+	for i := 0; i < len(id); i++ {
+		c := id[i]
+		if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_' || c == '-' || c == '.' || c == ':') {
+			return false
+		}
+	}
+	return true
+}
+
+// normalizeAvatarHash returns a lowercase 64-char hash, "none", or "" (unset).
+func normalizeAvatarHash(h string) string {
+	h = strings.ToLower(strings.TrimSpace(h))
+	if h == "" || h == "none" {
+		return h
+	}
+	if !isValidHex64(h) {
+		return "none"
+	}
+	return h
+}
+
 func sanitizeFiniteFloat(v float32) float32 {
 	if math.IsNaN(float64(v)) || math.IsInf(float64(v), 0) {
 		return 0
@@ -2539,6 +2626,25 @@ func finiteVec3(p []float32) bool {
 		}
 	}
 	return true
+}
+
+// challengeDomains lists the host names a login signature may be bound to.
+//
+// The signature covers "<nonce>:<timestamp>:<host the client dialled>", which is what
+// stops another server from relaying our challenge to one of its visitors and logging
+// in here as them. That only holds if we refuse names we don't answer to, so when the
+// operator set -domain we accept just that name (plus loopback names for connections
+// that really come from this machine). Without -domain we can't know our public name
+// and fall back to the Host header, as before.
+func (s *Rektor87Server) challengeDomains(reqHost, remoteIP string) []string {
+	if !s.domainExplicit {
+		return []string{s.domain, reqHost, "127.0.0.1", "localhost"}
+	}
+	domains := []string{s.domain}
+	if ip := net.ParseIP(remoteIP); ip != nil && ip.IsLoopback() {
+		domains = append(domains, reqHost, "127.0.0.1", "localhost", "::1")
+	}
+	return domains
 }
 
 func (s *Rektor87Server) sendError(cc *ClientConn, code, message string) {
@@ -2606,7 +2712,10 @@ func (s *Rektor87Server) handleWS(w http.ResponseWriter, r *http.Request) {
 		_ = conn.WriteJSON(WireMsg{Type: "ERROR", ProtoVersion: ProtocolVersion, Code: "ERR_PROTO_MISMATCH", Message: "unsupported proto_version"})
 		return
 	}
-	if !isValidHex64(strings.TrimSpace(auth.PubKey)) {
+	// Canonicalise the key once: every map (clients, bans, admins, prop owners) is keyed
+	// by the lowercase hex form, so mixed-case keys can't create a second identity.
+	auth.PubKey = strings.ToLower(strings.TrimSpace(auth.PubKey))
+	if !isValidHex64(auth.PubKey) {
 		_ = conn.WriteJSON(WireMsg{Type: "ERROR", Code: "ERR_AUTH_FAILED", Message: "invalid Ed25519 pubkey"})
 		return
 	}
@@ -2618,14 +2727,18 @@ func (s *Rektor87Server) handleWS(w http.ResponseWriter, r *http.Request) {
 		_ = conn.WriteJSON(WireMsg{Type: "ERROR", Code: "ERR_POW_FAILED", Message: "proof-of-work target not met"})
 		return
 	}
-	if !verifyChallengeWithCandidates(auth.PubKey, nonce, ts, []string{s.domain, reqHost, "127.0.0.1", "localhost"}, auth.Signature) {
+	if !verifyChallengeWithCandidates(auth.PubKey, nonce, ts, s.challengeDomains(reqHost, ip), auth.Signature) {
 		_ = conn.WriteJSON(WireMsg{Type: "ERROR", Code: "ERR_AUTH_FAILED", Message: "invalid Ed25519 challenge signature"})
 		return
 	}
 
-	pubLower := strings.ToLower(auth.PubKey)
+	pubLower := auth.PubKey
 	hwLower := strings.ToLower(strings.TrimSpace(auth.HWID))
-	avLower := strings.ToLower(auth.AvatarHash)
+	if len(hwLower) > 128 {
+		hwLower = hwLower[:128]
+	}
+	auth.AvatarHash = normalizeAvatarHash(auth.AvatarHash)
+	avLower := auth.AvatarHash
 
 	s.mu.RLock()
 	banned := s.bannedKeys[pubLower] || s.bannedKeys[auth.PubKey] ||
@@ -2642,8 +2755,15 @@ func (s *Rektor87Server) handleWS(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// A bot started before the owner's first login must not take the first-start admin slot.
+	isBot := strings.HasPrefix(strings.TrimSpace(auth.Nick), "[NPC]")
+	for _, c := range auth.Capabilities {
+		if strings.EqualFold(strings.TrimSpace(c), "npc") {
+			isBot = true
+		}
+	}
 	autoClaimedAdmin := false
-	if !banned && !blockedAvatar && !isAdmin && isValidHex64(pubLower) {
+	if !banned && !blockedAvatar && !isAdmin && !isBot && isValidHex64(pubLower) {
 		s.mu.Lock()
 		if !s.firstAdminClaimed && len(s.adminKeys) == 0 && len(s.cliAdmins) == 0 {
 			s.firstAdminClaimed = true
@@ -2665,10 +2785,8 @@ func (s *Rektor87Server) handleWS(w http.ResponseWriter, r *http.Request) {
 		_ = conn.WriteJSON(WireMsg{Type: "ERROR", Code: "ERR_BLOCKED_AVATAR", Message: "avatar hash is blocked"})
 		return
 	}
-	if auth.AvatarHash != "" && auth.AvatarHash != "none" && !isValidHex64(auth.AvatarHash) {
-		auth.AvatarHash = "none"
-	}
-	cc.pubKey, cc.hwID, cc.ip, cc.lastActiveAt = auth.PubKey, hwLower, ip, time.Now()
+	cc.pubKey, cc.hwID, cc.ip = auth.PubKey, hwLower, ip
+	cc.lastActiveNano.Store(time.Now().UnixNano())
 	cc.avatarHash = auth.AvatarHash
 	cc.nick = sanitizeNick(auth.Nick, auth.PubKey)
 	cc.capabilities = sanitizeCaps(auth.Capabilities)
@@ -2792,6 +2910,14 @@ func (s *Rektor87Server) handleWS(w http.ResponseWriter, r *http.Request) {
 		_ = conn.SetReadDeadline(time.Now().Add(PongWait))
 
 		if msgType == websocket.BinaryMessage {
+			nowVoice := time.Now()
+			if nowVoice.Sub(cc.voiceWinStart) >= time.Second {
+				cc.voiceWinStart, cc.voiceWinCount = nowVoice, 0
+			}
+			cc.voiceWinCount++
+			if cc.voiceWinCount > MaxVoiceFramesPerSec {
+				continue
+			}
 			if len(raw) > 1 && raw[0] == 0x02 && len(raw) <= MaxVoiceFrameBytes {
 				if pubBytes, err := hex.DecodeString(auth.PubKey); err == nil && len(pubBytes) == 32 {
 					pkt := make([]byte, 1+32+len(raw)-1)
@@ -2805,7 +2931,7 @@ func (s *Rektor87Server) handleWS(w http.ResponseWriter, r *http.Request) {
 		}
 
 		nowFrame := time.Now()
-		cc.lastActiveAt = nowFrame
+		cc.lastActiveNano.Store(nowFrame.UnixNano())
 		if cc.msgWindowStart.IsZero() || nowFrame.Sub(cc.msgWindowStart) >= time.Second {
 			cc.msgWindowStart = nowFrame
 			cc.msgWindowCount = 1
@@ -2821,7 +2947,13 @@ func (s *Rektor87Server) handleWS(w http.ResponseWriter, r *http.Request) {
 			s.sendError(cc, "ERR_BAD_JSON", "malformed JSON frame")
 			continue
 		}
+		// Never trust client-supplied identity; relayed frames are rebuilt below from an
+		// explicit field list so peers can't be used to fan out arbitrary payloads.
 		msg.PubKey = auth.PubKey
+		msg.TargetPub = strings.ToLower(strings.TrimSpace(msg.TargetPub))
+		if msg.TargetPub != "" && !isValidHex64(msg.TargetPub) {
+			continue
+		}
 
 		switch msg.Type {
 		case "STATE":
@@ -2833,33 +2965,39 @@ func (s *Rektor87Server) handleWS(w http.ResponseWriter, r *http.Request) {
 			if len(msg.Pos) > 0 && !finiteVec3(msg.Pos) {
 				continue
 			}
-			msg.Yaw, msg.Pitch, msg.Roll = sanitizeFiniteFloat(msg.Yaw), sanitizeFiniteFloat(msg.Pitch), sanitizeFiniteFloat(msg.Roll)
+			out := WireMsg{
+				Type: "STATE", PubKey: auth.PubKey,
+				Yaw: sanitizeFiniteFloat(msg.Yaw), Pitch: sanitizeFiniteFloat(msg.Pitch), Roll: sanitizeFiniteFloat(msg.Roll),
+				AnimClip: msg.AnimClip, Scale: msg.Scale,
+				AvatarHash: normalizeAvatarHash(msg.AvatarHash),
+			}
+			if out.AnimClip < -1 || out.AnimClip > 64 {
+				out.AnimClip = 0
+			}
+			if math.IsNaN(float64(out.Scale)) || math.IsInf(float64(out.Scale), 0) || out.Scale < 0.25 || out.Scale > 4.0 {
+				out.Scale = 1.0
+			}
 			s.mu.Lock()
 			if len(msg.Pos) == 3 {
 				cc.pos = [3]float32{msg.Pos[0], msg.Pos[1], msg.Pos[2]}
 				cc.hasState = true
+				out.Pos = []float32{msg.Pos[0], msg.Pos[1], msg.Pos[2]}
 			}
-			cc.yaw = msg.Yaw
+			cc.yaw = out.Yaw
 			if msg.Nick != "" {
 				cc.nick = sanitizeNick(msg.Nick, auth.PubKey)
 			}
-			if msg.AvatarHash != "" {
-				cc.avatarHash = msg.AvatarHash
+			if out.AvatarHash != "" {
+				if out.AvatarHash != "none" && s.blockedItems[out.AvatarHash] {
+					out.AvatarHash = "none"
+				}
+				cc.avatarHash = out.AvatarHash
 			}
-			if msg.AnimClip < -1 || msg.AnimClip > 64 {
-				msg.AnimClip = 0
-			}
-			cc.animClip = msg.AnimClip
-			if math.IsNaN(float64(msg.Scale)) || math.IsInf(float64(msg.Scale), 0) || msg.Scale < 0.25 || msg.Scale > 4.0 {
-				msg.Scale = 1.0
-			}
-			cc.avatarScale = msg.Scale
-			msg.Nick = cc.nick
+			cc.animClip = out.AnimClip
+			cc.avatarScale = out.Scale
+			out.Nick = cc.nick
 			s.mu.Unlock()
-			if msg.AvatarHash != "" && msg.AvatarHash != "none" && s.isItemBlocked(msg.AvatarHash) {
-				msg.AvatarHash = "none"
-			}
-			s.broadcast(auth.PubKey, msg, true)
+			s.broadcast(auth.PubKey, out, true)
 
 		case "REQ_ASSET":
 			if !isValidHex64(msg.Hash) || s.isItemBlocked(msg.Hash) {
@@ -2869,17 +3007,19 @@ func (s *Rektor87Server) handleWS(w http.ResponseWriter, r *http.Request) {
 				continue
 			}
 			cc.lastReqAssetAt = time.Now()
+			req := WireMsg{Type: "REQ_ASSET", PubKey: auth.PubKey, Hash: strings.ToLower(msg.Hash)}
 			if msg.TargetPub != "" {
 				s.mu.RLock()
 				online := s.clients[msg.TargetPub] != nil
 				s.mu.RUnlock()
 				if online {
-					s.sendTo(msg.TargetPub, msg, false)
+					req.TargetPub = msg.TargetPub
+					s.sendTo(msg.TargetPub, req, false)
 				} else if !s.streamCachedPropToPeer(cc, msg.Hash) {
-					s.broadcast(auth.PubKey, WireMsg{Type: "REQ_ASSET", PubKey: auth.PubKey, Hash: msg.Hash}, false)
+					s.broadcast(auth.PubKey, req, false)
 				}
 			} else if !s.streamCachedPropToPeer(cc, msg.Hash) {
-				s.broadcast(auth.PubKey, msg, false)
+				s.broadcast(auth.PubKey, req, false)
 			}
 
 		case "ASSET_CHUNK":
@@ -2889,54 +3029,65 @@ func (s *Rektor87Server) handleWS(w http.ResponseWriter, r *http.Request) {
 			if (msg.TargetPub == "" || strings.EqualFold(msg.TargetPub, auth.PubKey)) && s.handleCacheChunk(auth.PubKey, msg) {
 				continue
 			}
+			if msg.Total <= 0 || msg.Total > 512 || msg.Seq < 0 || msg.Seq >= msg.Total {
+				continue
+			}
+			chunk := WireMsg{
+				Type: "ASSET_CHUNK", PubKey: auth.PubKey, TargetPub: msg.TargetPub, Hash: strings.ToLower(msg.Hash),
+				Seq: msg.Seq, Total: msg.Total, Data: msg.Data,
+			}
 			if msg.TargetPub != "" {
-				s.sendTo(msg.TargetPub, msg, false)
+				s.sendTo(msg.TargetPub, chunk, false)
 			} else {
-				s.broadcast(auth.PubKey, msg, false)
+				s.broadcast(auth.PubKey, chunk, false)
 			}
 
 		case "PROP_SPAWN":
-			if s.placementMode == "forbid" {
+			mode := s.currentPlacement()
+			if mode == "forbid" {
 				s.sendError(cc, "ERR_PLACEMENT_FORBIDDEN", "prop placement is disabled")
 				continue
 			}
-			if s.placementMode == "admin_only" {
+			if mode == "admin_only" || mode == "verified_only" {
 				s.mu.RLock()
-				isAdm := s.adminKeys[pubLower]
+				canBuild := s.adminKeys[pubLower] || (mode == "verified_only" && s.builderKeys[pubLower])
 				s.mu.RUnlock()
-				if !isAdm {
+				if !canBuild && mode == "admin_only" {
 					s.sendError(cc, "ERR_PLACEMENT_ADMIN_ONLY", "prop placement is restricted to admins")
 					continue
 				}
-			}
-			if s.placementMode == "verified_only" {
-				s.mu.RLock()
-				canBuild := s.adminKeys[pubLower] || s.builderKeys[pubLower]
-				s.mu.RUnlock()
 				if !canBuild {
 					s.sendError(cc, "ERR_PLACEMENT_VERIFIED_ONLY", "prop placement requires builders.txt allowlist")
 					continue
 				}
 			}
-			if !isValidHex64(msg.Hash) || msg.PropID == "" || len(msg.PropID) > 64 || !finiteVec3(msg.Pos) {
+			if !isValidHex64(msg.Hash) || !isValidPropID(msg.PropID) || !finiteVec3(msg.Pos) {
 				continue
 			}
 			if !cc.lastSpawnAt.IsZero() && time.Since(cc.lastSpawnAt) < 120*time.Millisecond {
 				continue
 			}
 			cc.lastSpawnAt = time.Now()
-			msg.Yaw, msg.Pitch, msg.Roll = sanitizeFiniteFloat(msg.Yaw), sanitizeFiniteFloat(msg.Pitch), sanitizeFiniteFloat(msg.Roll)
-			if math.IsNaN(float64(msg.Scale)) || math.IsInf(float64(msg.Scale), 0) || msg.Scale <= 0 {
-				msg.Scale = 1.0
-			} else if msg.Scale > 25.0 {
-				msg.Scale = 25.0
+			hLower := strings.ToLower(msg.Hash)
+			// Store and relay only the fields a prop actually has. The raw frame can be
+			// up to 512 KB and used to be persisted and re-sent to every joiner as-is.
+			prop := WireMsg{
+				Type: "PROP_SPAWN", PubKey: auth.PubKey, PropID: msg.PropID, Hash: hLower,
+				Text: sanitizeControlChars(msg.Text, 80),
+				Pos:  []float32{msg.Pos[0], msg.Pos[1], msg.Pos[2]},
+				Yaw:  sanitizeFiniteFloat(msg.Yaw), Pitch: sanitizeFiniteFloat(msg.Pitch), Roll: sanitizeFiniteFloat(msg.Roll),
+				Scale: msg.Scale, AnimClip: msg.AnimClip,
 			}
-			if msg.AnimClip < -1 || msg.AnimClip > 64 {
-				msg.AnimClip = 0
+			if math.IsNaN(float64(prop.Scale)) || math.IsInf(float64(prop.Scale), 0) || prop.Scale <= 0 {
+				prop.Scale = 1.0
+			} else if prop.Scale > 25.0 {
+				prop.Scale = 25.0
+			}
+			if prop.AnimClip < -1 || prop.AnimClip > 64 {
+				prop.AnimClip = 0
 			}
 			s.mu.Lock()
-			hLower := strings.ToLower(msg.Hash)
-			if s.blockedItems[hLower] || s.blockedItems[msg.Hash] {
+			if s.blockedItems[hLower] {
 				s.mu.Unlock()
 				s.sendError(cc, "ERR_BLOCKED_ITEM", "prop hash is blocked")
 				continue
@@ -2949,31 +3100,32 @@ func (s *Rektor87Server) handleWS(w http.ResponseWriter, r *http.Request) {
 					continue
 				}
 			}
-			if existing, exists := s.props[msg.PropID]; exists && existing.PubKey != auth.PubKey {
+			existing, isMove := s.props[prop.PropID]
+			if isMove && !strings.EqualFold(existing.PubKey, auth.PubKey) {
 				s.mu.Unlock()
 				continue
 			}
 			owned := 0
 			for _, pr := range s.props {
-				if pr.PubKey == auth.PubKey && pr.PropID != msg.PropID {
+				if strings.EqualFold(pr.PubKey, auth.PubKey) && pr.PropID != prop.PropID {
 					owned++
 				}
 			}
-			if owned >= MaxPropsPerClient || len(s.props) >= MaxTotalProps {
+			// Moving a prop you already own must keep working when the world is full.
+			if owned >= MaxPropsPerClient || (!isMove && len(s.props) >= MaxTotalProps) {
 				s.mu.Unlock()
 				s.sendError(cc, "ERR_PROP_LIMIT", "prop limit reached")
 				continue
 			}
-			msg.Text = sanitizeControlChars(msg.Text, 80)
-			s.props[msg.PropID] = msg
+			s.props[prop.PropID] = prop
 			s.savePersistentPropsLocked()
 			propTotal := len(s.props)
 			s.mu.Unlock()
-			log.Printf("Prop spawned: id=%s by=%s hash=%s pos=[%.2f,%.2f,%.2f] (total=%d, mode=%s)", msg.PropID, cc.nick, hLower[:12], msg.Pos[0], msg.Pos[1], msg.Pos[2], propTotal, s.placementMode)
-			s.appendAuditLog("PROP_SPAWN", cc.nick, auth.PubKey, fmt.Sprintf("id=%s hash=%s pos=[%.1f,%.1f,%.1f]", msg.PropID, hLower[:12], msg.Pos[0], msg.Pos[1], msg.Pos[2]))
+			log.Printf("Prop spawned: id=%s by=%s hash=%s pos=[%.2f,%.2f,%.2f] (total=%d, mode=%s)", prop.PropID, cc.nick, hLower[:12], prop.Pos[0], prop.Pos[1], prop.Pos[2], propTotal, mode)
+			s.appendAuditLog("PROP_SPAWN", cc.nick, auth.PubKey, fmt.Sprintf("id=%s hash=%s pos=[%.1f,%.1f,%.1f]", prop.PropID, hLower[:12], prop.Pos[0], prop.Pos[1], prop.Pos[2]))
 
-			s.requestPropCacheFromClient(cc, auth.PubKey, msg.Hash)
-			s.broadcast(auth.PubKey, msg, false)
+			s.requestPropCacheFromClient(cc, auth.PubKey, hLower)
+			s.broadcast(auth.PubKey, prop, false)
 
 		case "PROP_ANIM":
 			if msg.PropID == "" || msg.AnimClip < -1 || msg.AnimClip > 64 {
@@ -3032,7 +3184,7 @@ func (s *Rektor87Server) handleWS(w http.ResponseWriter, r *http.Request) {
 			s.mu.Unlock()
 			if allow {
 				s.appendAuditLog("PROP_REMOVE", cc.nick, auth.PubKey, "id="+msg.PropID)
-				s.broadcast("", msg, false)
+				s.broadcast("", WireMsg{Type: "PROP_REMOVE", PubKey: auth.PubKey, PropID: msg.PropID}, false)
 			}
 
 		case "CHAT":
@@ -3047,6 +3199,11 @@ func (s *Rektor87Server) handleWS(w http.ResponseWriter, r *http.Request) {
 				maxChatLen = 2048
 			}
 			if txt == "" || len(txt) > maxChatLen {
+				continue
+			}
+			// Strip control characters (newlines, escapes) so chat can't forge extra
+			// lines in other players' chat boxes or in the server log.
+			if txt = sanitizeControlChars(txt, 0); txt == "" {
 				continue
 			}
 			if txt == "/clearmyprops" {
@@ -3158,14 +3315,21 @@ func (s *Rektor87Server) handleWS(w http.ResponseWriter, r *http.Request) {
 				s.handleAdminCommand(cc, txt)
 				continue
 			}
-			msg.Text, msg.Nick, msg.Timestamp = txt, cc.nick, now.Unix()
-			if msg.Channel == "proximity" {
-				s.broadcastProximity(cc, msg, 35.0)
-			} else if msg.Channel == "whisper" && msg.TargetPub != "" {
-				s.sendTo(msg.TargetPub, msg, false)
-			} else {
-				msg.Channel = "global"
-				s.broadcast(auth.PubKey, msg, false)
+			chat := WireMsg{Type: "CHAT", PubKey: auth.PubKey, Nick: cc.nick, Text: txt, Timestamp: now.Unix()}
+			switch {
+			case msg.Channel == "proximity":
+				chat.Channel = "proximity"
+				s.broadcastProximity(cc, chat, 35.0)
+			case msg.Channel == "whisper":
+				// A whisper with no recipient used to fall through to global chat.
+				if msg.TargetPub == "" {
+					continue
+				}
+				chat.Channel, chat.TargetPub = "whisper", msg.TargetPub
+				s.sendTo(msg.TargetPub, chat, false)
+			default:
+				chat.Channel = "global"
+				s.broadcast(auth.PubKey, chat, false)
 			}
 		}
 	}
@@ -3295,6 +3459,10 @@ func (s *Rektor87Server) handleAdminCommand(cc *ClientConn, cmd string) {
 		if cmd != "/clearradio" {
 			fields := strings.Fields(strings.TrimSpace(strings.TrimPrefix(cmd, "/setradio")))
 			if len(fields) > 0 && !strings.EqualFold(fields[0], "off") {
+				if !strings.HasPrefix(fields[0], "http://") && !strings.HasPrefix(fields[0], "https://") {
+					s.sendError(cc, "ERR_SETRADIO", "stream URL must start with http:// or https://")
+					return
+				}
 				streamURL = fields[0]
 				if len(fields) > 1 {
 					title = sanitizeControlChars(strings.Join(fields[1:], " "), 48)
@@ -3421,8 +3589,8 @@ func (s *Rektor87Server) handleAdminCommand(cc *ClientConn, cmd string) {
 		}
 	case cmd == "/setplacement" || strings.HasPrefix(cmd, "/setplacement "):
 		pmArg := strings.ToLower(strings.TrimSpace(strings.TrimPrefix(cmd, "/setplacement")))
-		if pmArg != "forbid" && pmArg != "ephemeral" && pmArg != "admin_only" && pmArg != "verified_only" && pmArg != "persistent" {
-			cc.enqueueJSON(WireMsg{Type: "CHAT", Nick: "REKTOR87", Channel: "whisper", Text: "Usage: /setplacement <forbid|ephemeral|admin_only|persistent>", Timestamp: time.Now().Unix()}, false)
+		if !isValidPlacementMode(pmArg) {
+			cc.enqueueJSON(WireMsg{Type: "CHAT", Nick: "REKTOR87", Channel: "whisper", Text: "Usage: /setplacement <forbid|ephemeral|admin_only|verified_only|persistent>", Timestamp: time.Now().Unix()}, false)
 			return
 		}
 		s.mu.Lock()
@@ -3708,6 +3876,10 @@ func (s *Rektor87Server) handleAdminWhois(cc *ClientConn, cmd string) {
 		return
 	}
 	q := strings.ToLower(strings.TrimSpace(strings.TrimPrefix(strings.TrimPrefix(cmd, "/whois"), "/playerinfo")))
+	if q == "" {
+		cc.enqueueJSON(WireMsg{Type: "CHAT", Nick: "REKTOR87", Channel: "whisper", Text: "Usage: /whois <nick|pubkey prefix>", Timestamp: time.Now().Unix()}, false)
+		return
+	}
 	s.mu.RLock()
 	for pub, peer := range s.clients {
 		if strings.HasPrefix(strings.ToLower(pub), q) || strings.EqualFold(peer.nick, q) {
@@ -3795,8 +3967,15 @@ func (s *Rektor87Server) broadcastProximity(sender *ClientConn, msg WireMsg, rad
 		}
 	}
 	s.mu.RUnlock()
+	if len(targets) == 0 {
+		return
+	}
+	b, err := json.Marshal(msg)
+	if err != nil {
+		return
+	}
 	for _, t := range targets {
-		t.enqueueJSON(msg, false)
+		t.enqueueRaw(websocket.TextMessage, b, false)
 	}
 }
 
@@ -3815,8 +3994,15 @@ func (s *Rektor87Server) broadcast(senderPub string, msg WireMsg, dropOK bool) {
 		}
 	}
 	s.mu.RUnlock()
+	if len(peers) == 0 {
+		return
+	}
+	b, err := json.Marshal(msg)
+	if err != nil {
+		return
+	}
 	for _, p := range peers {
-		p.enqueueJSON(msg, dropOK)
+		p.enqueueRaw(websocket.TextMessage, b, dropOK)
 	}
 }
 
