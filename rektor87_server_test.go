@@ -456,6 +456,38 @@ func TestDirectoryListsOnlyRealAnnouncers(t *testing.T) {
 	}
 }
 
+// newTestHost starts a main world plus the named sub-worlds behind a router.
+func newTestHost(t *testing.T, admin string, subNames ...string) (*worldHost, *httptest.Server) {
+	t.Helper()
+	root := t.TempDir()
+	opts := worldOptions{domain: "127.0.0.1", serveHTTP: true, placement: "ephemeral", placementExplicit: true,
+		cliAdmins: map[string]bool{}}
+	if admin != "" {
+		opts.cliAdmins[admin] = true
+	}
+	mainDir := filepath.Join(root, "main")
+	if err := ensureWorldDir(mainDir, "127.0.0.1:0", "127.0.0.1", "ephemeral"); err != nil {
+		t.Fatal(err)
+	}
+	host := &worldHost{subs: make(map[string]*Rektor87Server), opts: opts, worldsDir: filepath.Join(root, "worlds"),
+		listenAddr: "127.0.0.1:0", baseURL: "http://127.0.0.1:7777"}
+	host.main = newWorld(opts, "", mainDir, "http://127.0.0.1:7777/world.toml", nil)
+	host.main.host = host
+	for _, name := range subNames {
+		if _, err := host.openWorld(name); err != nil {
+			t.Fatal(err)
+		}
+	}
+	ts := httptest.NewServer(&worldRouter{host: host})
+	t.Cleanup(func() {
+		for _, w := range host.worlds() {
+			w.shutdown()
+		}
+		ts.Close()
+	})
+	return host, ts
+}
+
 func TestMultiWorldHosting(t *testing.T) {
 	root := t.TempDir()
 	worlds := filepath.Join(root, "worlds")
@@ -470,41 +502,9 @@ func TestMultiWorldHosting(t *testing.T) {
 	}
 
 	admin := strings.Repeat("a", 64)
-	opts := worldOptions{domain: "127.0.0.1", serveHTTP: true, placement: "ephemeral", placementExplicit: true,
-		cliAdmins: map[string]bool{admin: true}}
-	mainDir := filepath.Join(root, "main")
-	if err := ensureWorldDir(mainDir, "127.0.0.1:0", "127.0.0.1", "ephemeral"); err != nil {
-		t.Fatal(err)
-	}
-	mainWorld := newWorld(opts, "", mainDir, "http://127.0.0.1:7777/world.toml", nil)
-	subs := map[string]*Rektor87Server{}
-	all := []*Rektor87Server{mainWorld}
-	for _, name := range names {
-		dir := filepath.Join(worlds, name)
-		if err := ensureWorldDir(dir, "127.0.0.1:0", "127.0.0.1", "ephemeral"); err != nil {
-			t.Fatal(err)
-		}
-		sub := newWorld(worldOptions{domain: "127.0.0.1", serveHTTP: true, placement: "ephemeral", placementExplicit: true, cliAdmins: map[string]bool{}},
-			name, dir, "http://127.0.0.1:7777/"+name+"/world.toml", mainWorld)
-		sub.worldTitle = name
-		subs[name] = sub
-		all = append(all, sub)
-	}
-	for _, w := range all {
-		for _, o := range all {
-			if o != w {
-				w.siblings = append(w.siblings, o)
-			}
-		}
-	}
-	ts := httptest.NewServer(&worldRouter{main: mainWorld, worlds: subs})
-	t.Cleanup(func() {
-		for _, w := range all {
-			w.shutdown()
-		}
-		ts.Close()
-	})
-
+	host, ts := newTestHost(t, admin, "arena", "shop")
+	mainWorld := host.main
+	subs := map[string]*Rektor87Server{"arena": host.lookup("arena"), "shop": host.lookup("shop")}
 	// The main world's admins administer every sub-world; nobody else is handed admin there.
 	if !subs["arena"].adminKeys[admin] {
 		t.Error("sub-world did not inherit the main world's admin")
@@ -566,5 +566,139 @@ func TestMultiWorldHosting(t *testing.T) {
 	subs["arena"].mu.RUnlock()
 	if nMain != 1 || nArena != 2 {
 		t.Errorf("players: main=%d arena=%d, want 1 and 2", nMain, nArena)
+	}
+}
+
+// chatReply sends a chat line and returns the server's next private reply.
+func (p *testPeer) chatReply(text string) string {
+	p.t.Helper()
+	time.Sleep(300 * time.Millisecond) // chat rate limit
+	p.send(WireMsg{Type: "CHAT", Channel: "global", Text: text})
+	deadline := time.Now().Add(3 * time.Second)
+	for {
+		_ = p.conn.SetReadDeadline(deadline)
+		_, raw, err := p.conn.ReadMessage()
+		if err != nil {
+			p.t.Fatalf("no reply to %q: %v", text, err)
+		}
+		var m WireMsg
+		if json.Unmarshal(raw, &m) != nil {
+			continue
+		}
+		if m.Type == "ERROR" {
+			return "ERROR: " + m.Message
+		}
+		if m.Type == "CHAT" && m.PubKey == "" && m.Nick == "REKTOR87" {
+			// Skip the greetings every admin gets at login.
+			if strings.Contains(m.Text, "Admin authenticated") || strings.HasPrefix(m.Text, "World management:") {
+				continue
+			}
+			return m.Text
+		}
+	}
+}
+
+func TestWorldsCreatedAndOwnedAtRuntime(t *testing.T) {
+	host, ts := newTestHost(t, "")
+
+	// The first player in the main world becomes the server admin.
+	boss := dialPeer(t, ts, "boss", false)
+	bob := dialPeer(t, ts, "bob", false)
+	if !host.main.isServerAdmin(boss.pub) || host.main.isServerAdmin(bob.pub) {
+		t.Fatal("expected boss (first to join) to be the only server admin")
+	}
+
+	// Ordinary players can list worlds but not create them.
+	if r := bob.chatReply("/worlds"); !strings.Contains(r, "Worlds on this server (1)") {
+		t.Errorf("/worlds = %q", r)
+	}
+	if r := bob.chatReply("/newworld mine"); !strings.HasPrefix(r, "ERROR") {
+		t.Errorf("non-admin /newworld = %q", r)
+	}
+	for _, bad := range []string{"/newworld Bad.Name", "/newworld main", "/newworld ../x"} {
+		if r := boss.chatReply(bad); !strings.Contains(r, "Could not create") {
+			t.Errorf("%s = %q", bad, r)
+		}
+	}
+
+	// The admin creates a world and hands it to bob, without a restart.
+	if r := boss.chatReply("/newworld garden bob"); !strings.Contains(r, "127.0.0.1:7777/garden") {
+		t.Fatalf("/newworld garden bob = %q", r)
+	}
+	garden := host.lookup("garden")
+	if garden == nil {
+		t.Fatal("garden is not hosted")
+	}
+	resp, err := http.Get(ts.URL + "/garden/status.json")
+	if err != nil || resp.StatusCode != 200 {
+		t.Fatalf("new world is not reachable: %v", err)
+	}
+	resp.Body.Close()
+	if r := boss.chatReply("/newworld garden"); !strings.Contains(r, "already running") {
+		t.Errorf("duplicate /newworld = %q", r)
+	}
+
+	// bob owns the garden and nothing else; the server admin is admin there too.
+	garden.mu.RLock()
+	bobOwns, bossInherits, saved := garden.adminKeys[bob.pub], garden.adminKeys[boss.pub], garden.tomlAdmins[boss.pub]
+	garden.mu.RUnlock()
+	if !bobOwns || !bossInherits {
+		t.Errorf("garden admins: bob=%v boss=%v, want both", bobOwns, bossInherits)
+	}
+	if saved {
+		t.Error("the inherited server admin was written into the sub-world's world.toml")
+	}
+	if host.main.isServerAdmin(bob.pub) {
+		t.Error("owning a world made bob a server admin")
+	}
+	raw, _ := os.ReadFile(filepath.Join(garden.worldDir, "world.toml"))
+	if !strings.Contains(string(raw), bob.pub) || strings.Contains(string(raw), boss.pub) {
+		t.Errorf("garden world.toml admins wrong:\n%s", raw)
+	}
+
+	// In his world bob can use admin commands, but he still can't manage worlds.
+	bobInGarden := dialPeerAt(t, ts.URL+"/garden", "bob2", false)
+	_ = bobInGarden // a different key: just proves the world accepts logins
+	if r := bob.chatReply("/delworld garden"); !strings.HasPrefix(r, "ERROR") {
+		t.Errorf("owner /delworld = %q", r)
+	}
+
+	// Ownership can be taken back, and given for an existing world.
+	if r := boss.chatReply("/takeworld garden bob"); !strings.Contains(r, "no longer an admin") {
+		t.Errorf("/takeworld = %q", r)
+	}
+	garden.mu.RLock()
+	stillOwner := garden.adminKeys[bob.pub]
+	garden.mu.RUnlock()
+	if stillOwner {
+		t.Error("/takeworld did not remove bob")
+	}
+	if r := boss.chatReply("/takeworld garden " + boss.pub); !strings.Contains(r, "can't be removed") {
+		t.Errorf("removing an inherited admin = %q", r)
+	}
+	if r := boss.chatReply("/giveworld garden bob"); !strings.Contains(r, "now an admin of world") {
+		t.Errorf("/giveworld = %q", r)
+	}
+
+	// Removing a world takes it offline but keeps its files.
+	if r := boss.chatReply("/delworld garden"); !strings.Contains(r, "offline") {
+		t.Fatalf("/delworld = %q", r)
+	}
+	if host.lookup("garden") != nil {
+		t.Error("garden still hosted after /delworld")
+	}
+	resp, err = http.Get(ts.URL + "/garden/status.json")
+	if err == nil {
+		if resp.StatusCode != 404 {
+			t.Errorf("removed world still answers: %d", resp.StatusCode)
+		}
+		resp.Body.Close()
+	}
+	kept, _ := filepath.Glob(filepath.Join(host.worldsDir, ".removed-garden-*", "world.toml"))
+	if len(kept) != 1 {
+		t.Errorf("removed world's files were not kept: %v", kept)
+	}
+	if names, _ := discoverWorldFolders(host.worldsDir); len(names) != 0 {
+		t.Errorf("removed world would come back on restart: %v", names)
 	}
 }

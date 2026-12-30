@@ -89,7 +89,7 @@ The **first player to connect becomes admin** (saved to `world.toml`; bots are s
 | `verified_only` | admins and keys listed in `builders.txt` | yes |
 | `persistent` | anyone | yes |
 
-**Admin commands** (in chat, admins only): `/setspawn`, `/setenv <file.glb>`, `/setmotd`, `/setplacement`, `/maxplayers`, `/powbits`, `/addportal`, `/delportal`, `/clearportals`, `/setradio <url> [title]`, `/clearradio`, `/kick`, `/ban`, `/unban`, `/bans`, `/blockhash`, `/unblockhash`, `/blockedhashes`, `/addadmin`, `/admins`, `/addbuilder`, `/delbuilder`, `/builders`, `/banfeed`, `/federatedbans`, `/backupprops`, `/backups`, `/restoreprops <file>`, `/clearprops`, `/horrormode`, `/whois <player>`, `/reload`. Type `help` in the server console for the console equivalents.
+**Admin commands** (in chat, admins only): `/setspawn`, `/setenv <file.glb>`, `/setmotd`, `/setplacement`, `/maxplayers`, `/powbits`, `/addportal`, `/delportal`, `/clearportals`, `/setradio <url> [title]`, `/clearradio`, `/kick`, `/ban`, `/unban`, `/bans`, `/blockhash`, `/unblockhash`, `/blockedhashes`, `/addadmin`, `/deladmin`, `/admins`, `/addbuilder`, `/delbuilder`, `/builders`, `/banfeed`, `/federatedbans`, `/backupprops`, `/backups`, `/restoreprops <file>`, `/clearprops`, `/horrormode`, `/whois <player>`, `/reload`. Type `help` in the server console for the console equivalents.
 
 **The world folder**
 
@@ -121,13 +121,29 @@ mkdir -p worlds/arena worlds/shop
 | shop | `./worlds/shop` | `play.example.org:7777/shop` |
 
 - Each world is fully separate: its own `world.toml`, environment, script, props, bans, players and chat. A new empty subfolder is filled with starter files on the next start.
-- Folder names become the address, so use only `a-z`, `0-9`, `-` and `_`. Adding or removing a world needs a server restart.
-- Admins of the main world are admins in every world. Only the main world gives admin to its first visitor.
+- Folder names become the address, so use only `a-z`, `0-9`, `-` and `_`.
+- Admins of the main world are **server admins**: they are admins in every world and are the only ones who can create or remove worlds. Only the main world gives admin to its first visitor.
 - All worlds show up in the `Tab` world list automatically, and each one announces itself when `-announce` is set.
 - Link worlds with portals: stand where the portal should be and type `/addportal arena` (or `/addportal main`).
 - `-placement` is only the starting building mode for new worlds; after that each sub-world follows its own `world.toml`, so one can be open while another is admins-only.
 - In the server console, `worlds` lists every hosted world and `world <name>` (or `world main`) switches which one the console commands apply to.
 - Opening `http://host:7777/` in a browser shows the world's status page with links to the other worlds.
+
+### Creating worlds while the server runs
+
+Server admins can manage worlds from chat, in any world, with no restart (the server must have been started with `-worlds`):
+
+| Command | What it does |
+| --- | --- |
+| `/worlds` | Lists every world on the server and its address. Anyone can use it. |
+| `/newworld <name> [owner]` | Creates the world and brings it online at `host:port/<name>`. With an owner (a nick in your world, or a public key), that player becomes its admin. |
+| `/giveworld <world> <player>` | Makes a player admin of one world, and only that world. |
+| `/takeworld <world> <player>` | Removes that admin again. |
+| `/delworld <name>` | Takes a world offline. Its folder is kept, renamed to `.removed-<name>-<time>`; rename it back and restart to restore it. |
+
+A world owner has the normal admin commands inside their world (`/setenv`, `/setmotd`, `/kick`, `/addadmin`, `/deladmin`, …) but can't create, remove or hand out worlds. Owners are stored in that world's own `world.toml` under `[rules] admins`.
+
+The server console has `newworld <name>` and `delworld <name>` too.
 
 ## Public world list
 
