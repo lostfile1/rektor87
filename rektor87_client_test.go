@@ -165,3 +165,87 @@ func TestServerAddresses(t *testing.T) {
 		t.Errorf("directory entry for a sub-world rejected: %+v %v", e, ok)
 	}
 }
+
+func TestLuaWorldAPI(t *testing.T) {
+	script := `
+	    log = {}
+	    world.add_zone("door", 10, 0, 0, 2)
+	    function on_zone_enter(name)
+	        log[#log + 1] = "enter:" .. name
+	        local id = world.find_prop("gate")
+	        if id then
+	            world.move_prop(id, 5, 9, 5)
+	            world.turn_prop(id, 450)
+	        end
+	        world.play_sound("sounds/open.ogg", 0.5)
+	        world.play_sound("../../etc/passwd")
+	        world.play_sound("http://evil.example/x.ogg")
+	        world.teleport(100, 2, 100)
+	    end
+	    function on_zone_exit(name)
+	        log[#log + 1] = "exit:" .. name
+	        world.show_prop(world.find_prop("gate"), false)
+	    end
+	    function on_tick(dt)
+	        world.set_hud(table.concat(log, ",") .. "|" .. #world.props() .. "|" .. tostring(world.in_zone("door")))
+	    end`
+	env := newLuaWorldEnv(script, func(string) {})
+	if env == nil {
+		t.Fatal("script failed to load")
+	}
+	props := map[string]WorldProp{
+		"p1": {PropID: "p1", Text: "The Gate", Pos: rl.Vector3{X: 1}},
+		"p2": {PropID: "p2", Text: "lamp"},
+	}
+	at := func(x float32) { env.Tick(0.016, rl.Vector3{X: x}, rl.Vector3{}, 0, props) }
+
+	at(0)
+	if env.hudBanner != "|2|false" {
+		t.Errorf("outside: hud = %q", env.hudBanner)
+	}
+	if _, ok := env.PropFX("p1"); ok {
+		t.Error("prop changed before the zone was entered")
+	}
+
+	at(9) // inside the 2 m zone around x=10
+	at(9)
+	if env.hudBanner != "enter:door|2|true" {
+		t.Errorf("inside: hud = %q (enter must fire exactly once)", env.hudBanner)
+	}
+	fx, ok := env.PropFX("p1")
+	if !ok || !fx.HasPos || fx.Pos != (rl.Vector3{X: 5, Y: 9, Z: 5}) || !fx.HasYaw || fx.Yaw != 90 || fx.Hidden {
+		t.Errorf("prop override = %+v", fx)
+	}
+	if tp, ok := env.TakeTeleport(); !ok || tp != (rl.Vector3{X: 100, Y: 2, Z: 100}) {
+		t.Errorf("teleport = %+v %v", tp, ok)
+	}
+	if _, again := env.TakeTeleport(); again {
+		t.Error("teleport delivered twice")
+	}
+	snds := env.TakeSounds()
+	if len(snds) != 1 || snds[0].File != "sounds/open.ogg" || snds[0].Volume != 0.5 {
+		t.Errorf("sounds = %+v (unsafe names must be dropped)", snds)
+	}
+
+	at(0)
+	if fx, _ := env.PropFX("p1"); !fx.Hidden {
+		t.Error("on_zone_exit did not hide the prop")
+	}
+	at(0)
+	if env.hudBanner != "enter:door,exit:door|2|false" {
+		t.Errorf("after leaving: hud = %q", env.hudBanner)
+	}
+
+	// Overrides are dropped when the prop itself is removed from the world.
+	delete(props, "p1")
+	at(0)
+	if _, ok := env.PropFX("p1"); ok {
+		t.Error("override kept for a removed prop")
+	}
+
+	for name, want := range map[string]bool{"a.wav": true, "sfx/door.ogg": true, "a.exe": false, "/abs.ogg": false, "..\\x.ogg": false, "a b.ogg": false} {
+		if _, ok := cleanWorldSoundName(name); ok != want {
+			t.Errorf("cleanWorldSoundName(%q) = %v, want %v", name, ok, want)
+		}
+	}
+}

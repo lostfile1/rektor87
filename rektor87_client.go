@@ -1687,6 +1687,97 @@ func loadSynthWAVSound(wavBytes []byte) rl.Sound {
 	return snd
 }
 
+// worldSoundBank plays sound files that world.lua asks for. Files come from the
+// world folder over HTTP; downloads happen off the main thread and results are
+// handed back through a channel, because Raylib audio calls must stay on it.
+type worldSoundBank struct {
+	loaded  map[string]rl.Sound // key: server|file
+	pending map[string]float32  // downloads in flight -> volume to play at
+	failed  map[string]bool
+	results chan worldSoundResult
+}
+
+type worldSoundResult struct {
+	key  string
+	ext  string
+	data []byte
+}
+
+const (
+	worldSoundMaxBytes = 2 << 20
+	worldSoundMaxFiles = 32
+)
+
+func newWorldSoundBank() *worldSoundBank {
+	return &worldSoundBank{
+		loaded: make(map[string]rl.Sound), pending: make(map[string]float32),
+		failed: make(map[string]bool), results: make(chan worldSoundResult, 16),
+	}
+}
+
+func (b *worldSoundBank) Play(server, file string, vol float32) {
+	if b == nil || vol <= 0.01 || !rl.IsAudioDeviceReady() {
+		return
+	}
+	addr := normalizeServerAddr(server)
+	name, ok := cleanWorldSoundName(file)
+	if addr == "" || !ok {
+		return
+	}
+	key := addr + "|" + name
+	if snd, ok := b.loaded[key]; ok {
+		rl.SetSoundVolume(snd, clampFloat32(vol, 0, 1))
+		rl.PlaySound(snd)
+		return
+	}
+	if _, busy := b.pending[key]; busy || b.failed[key] || len(b.loaded)+len(b.pending) >= worldSoundMaxFiles {
+		return
+	}
+	b.pending[key] = vol
+	go func() {
+		res := worldSoundResult{key: key, ext: strings.ToLower(filepath.Ext(name))}
+		if resp, err := fastHTTPClient.Get("http://" + addr + "/" + name); err == nil {
+			if resp.StatusCode == http.StatusOK {
+				if body, err := io.ReadAll(io.LimitReader(resp.Body, worldSoundMaxBytes+1)); err == nil && len(body) <= worldSoundMaxBytes {
+					res.data = body
+				}
+			}
+			_ = resp.Body.Close()
+		}
+		b.results <- res
+	}()
+}
+
+// Pump finishes downloads on the main thread. Call once per frame.
+func (b *worldSoundBank) Pump() {
+	if b == nil {
+		return
+	}
+	for {
+		select {
+		case res := <-b.results:
+			vol := b.pending[res.key]
+			delete(b.pending, res.key)
+			if len(res.data) == 0 {
+				b.failed[res.key] = true
+				continue
+			}
+			w := rl.LoadWaveFromMemory(res.ext, res.data, int32(len(res.data)))
+			if w.FrameCount == 0 {
+				b.failed[res.key] = true
+				continue
+			}
+			snd := rl.LoadSoundFromWave(w)
+			rl.UnloadWave(w)
+			b.loaded[res.key] = snd
+			rl.SetSoundVolume(snd, clampFloat32(vol, 0, 1))
+			rl.PlaySound(snd)
+		default:
+			return
+		}
+	}
+}
+
 func newSFXBank() *SFXBank {
 	const sr = 22050
 	bank := &SFXBank{ready: true}
@@ -2375,6 +2466,97 @@ type LuaWorldEnv struct {
 	props      map[string]WorldProp
 	notifyFn   func(string)
 	lastNotify time.Time
+
+	// Script-driven effects. They are local to this player's client: every client
+	// runs the same world.lua, so a script that moves a door moves it for everyone
+	// who triggers it, without touching the saved world.
+	propFX       map[string]luaPropFX
+	zones        map[string]*luaZone
+	zoneOrder    []string
+	pendingTP    *rl.Vector3
+	lastTeleport time.Time
+	sounds       []luaSoundReq
+	soundWindow  time.Time
+	soundCount   int
+}
+
+// luaPropFX is a script's visual override for one prop.
+type luaPropFX struct {
+	HasPos bool
+	Pos    rl.Vector3
+	HasYaw bool
+	Yaw    float32
+	Hidden bool
+}
+
+type luaZone struct {
+	Center rl.Vector3
+	Radius float32
+	Inside bool
+}
+
+type luaSoundReq struct {
+	File   string
+	Volume float32
+}
+
+const (
+	luaMaxZones         = 64
+	luaMaxPropFX        = 512
+	luaMaxSoundsPerSec  = 6
+	luaWorldCoordLimit  = 100000.0
+	luaTeleportCooldown = 500 * time.Millisecond
+)
+
+// cleanWorldSoundName validates a sound file name a script asked for: a plain
+// relative path inside the world folder with an audio extension.
+func cleanWorldSoundName(name string) (string, bool) {
+	name = strings.TrimSpace(strings.ReplaceAll(name, "\\", "/"))
+	if name == "" || len(name) > 96 || strings.HasPrefix(name, "/") || strings.Contains(name, "..") || strings.ContainsAny(name, "?#%:@ \t\r\n") {
+		return "", false
+	}
+	switch strings.ToLower(filepath.Ext(name)) {
+	case ".wav", ".ogg", ".mp3", ".flac":
+		return name, true
+	}
+	return "", false
+}
+
+func luaFiniteCoord(v lua.LNumber) (float32, bool) {
+	f := float64(v)
+	if math.IsNaN(f) || math.IsInf(f, 0) || math.Abs(f) > luaWorldCoordLimit {
+		return 0, false
+	}
+	return float32(f), true
+}
+
+// PropFX returns the script's override for a prop, if any.
+func (e *LuaWorldEnv) PropFX(id string) (luaPropFX, bool) {
+	if e == nil || len(e.propFX) == 0 {
+		return luaPropFX{}, false
+	}
+	fx, ok := e.propFX[id]
+	return fx, ok
+}
+
+// TakeTeleport returns a teleport the script asked for since the last call.
+func (e *LuaWorldEnv) TakeTeleport() (rl.Vector3, bool) {
+	if e == nil || e.pendingTP == nil {
+		return rl.Vector3{}, false
+	}
+	p := *e.pendingTP
+	e.pendingTP = nil
+	return p, true
+}
+
+// TakeSounds returns the sounds the script asked to play since the last call.
+func (e *LuaWorldEnv) TakeSounds() []luaSoundReq {
+	if e == nil || len(e.sounds) == 0 {
+		return nil
+	}
+	out := e.sounds
+	e.sounds = nil
+	return out
 }
 
 func newLuaWorldEnv(scriptBody string, notifyFn func(string)) *LuaWorldEnv {
@@ -2416,7 +2598,7 @@ func newLuaWorldEnv(scriptBody string, notifyFn func(string)) *LuaWorldEnv {
 			return 1
 		}))
 	}
-	env := &LuaWorldEnv{L: L, notifyFn: notifyFn}
+	env := &LuaWorldEnv{L: L, notifyFn: notifyFn, propFX: make(map[string]luaPropFX), zones: make(map[string]*luaZone)}
 	worldTbl := L.NewTable()
 	L.SetField(worldTbl, "player_pos", L.NewFunction(func(ls *lua.LState) int {
 		ls.Push(lua.LNumber(env.playerPos.X))
@@ -2492,6 +2674,165 @@ func newLuaWorldEnv(scriptBody string, notifyFn func(string)) *LuaWorldEnv {
 		ls.Push(lua.LString(bestLbl))
 		return 3
 	}))
+	// ---- props: look up, and move / turn / hide them for this player ----
+	L.SetField(worldTbl, "props", L.NewFunction(func(ls *lua.LState) int {
+		ids := make([]string, 0, len(env.props))
+		for id := range env.props {
+			ids = append(ids, id)
+		}
+		sort.Strings(ids)
+		tbl := ls.NewTable()
+		for _, id := range ids {
+			tbl.Append(lua.LString(id))
+		}
+		ls.Push(tbl)
+		return 1
+	}))
+	L.SetField(worldTbl, "find_prop", L.NewFunction(func(ls *lua.LState) int {
+		want := strings.ToLower(strings.TrimSpace(ls.CheckString(1)))
+		best := ""
+		if want != "" {
+			for id, pr := range env.props {
+				if strings.Contains(strings.ToLower(pr.Text), want) && (best == "" || id < best) {
+					best = id
+				}
+			}
+		}
+		if best == "" {
+			ls.Push(lua.LNil)
+		} else {
+			ls.Push(lua.LString(best))
+		}
+		return 1
+	}))
+	L.SetField(worldTbl, "prop_label", L.NewFunction(func(ls *lua.LState) int {
+		if pr, ok := env.props[ls.CheckString(1)]; ok {
+			ls.Push(lua.LString(pr.Text))
+		} else {
+			ls.Push(lua.LNil)
+		}
+		return 1
+	}))
+	setFX := func(ls *lua.LState, change func(fx *luaPropFX) bool) int {
+		id := ls.CheckString(1)
+		if _, known := env.props[id]; !known {
+			ls.Push(lua.LFalse)
+			return 1
+		}
+		fx, had := env.propFX[id]
+		if !had && len(env.propFX) >= luaMaxPropFX {
+			ls.Push(lua.LFalse)
+			return 1
+		}
+		if !change(&fx) {
+			ls.Push(lua.LFalse)
+			return 1
+		}
+		env.propFX[id] = fx
+		ls.Push(lua.LTrue)
+		return 1
+	}
+	L.SetField(worldTbl, "move_prop", L.NewFunction(func(ls *lua.LState) int {
+		return setFX(ls, func(fx *luaPropFX) bool {
+			x, okX := luaFiniteCoord(ls.CheckNumber(2))
+			y, okY := luaFiniteCoord(ls.CheckNumber(3))
+			z, okZ := luaFiniteCoord(ls.CheckNumber(4))
+			if !okX || !okY || !okZ {
+				return false
+			}
+			fx.HasPos, fx.Pos = true, rl.NewVector3(x, y, z)
+			return true
+		})
+	}))
+	L.SetField(worldTbl, "turn_prop", L.NewFunction(func(ls *lua.LState) int {
+		return setFX(ls, func(fx *luaPropFX) bool {
+			yaw, ok := luaFiniteCoord(ls.CheckNumber(2))
+			if !ok {
+				return false
+			}
+			fx.HasYaw, fx.Yaw = true, float32(math.Mod(float64(yaw), 360))
+			return true
+		})
+	}))
+	L.SetField(worldTbl, "show_prop", L.NewFunction(func(ls *lua.LState) int {
+		return setFX(ls, func(fx *luaPropFX) bool {
+			fx.Hidden = !ls.ToBool(2)
+			return true
+		})
+	}))
+	L.SetField(worldTbl, "reset_prop", L.NewFunction(func(ls *lua.LState) int {
+		delete(env.propFX, ls.CheckString(1))
+		return 0
+	}))
+
+	// ---- zones: on_zone_enter(name) / on_zone_exit(name) fire for the local player ----
+	L.SetField(worldTbl, "add_zone", L.NewFunction(func(ls *lua.LState) int {
+		name := sanitizeText(ls.CheckString(1), 40)
+		x, okX := luaFiniteCoord(ls.CheckNumber(2))
+		y, okY := luaFiniteCoord(ls.CheckNumber(3))
+		z, okZ := luaFiniteCoord(ls.CheckNumber(4))
+		r, okR := luaFiniteCoord(ls.CheckNumber(5))
+		_, exists := env.zones[name]
+		if name == "" || !okX || !okY || !okZ || !okR || r <= 0 || (!exists && len(env.zones) >= luaMaxZones) {
+			ls.Push(lua.LFalse)
+			return 1
+		}
+		if !exists {
+			env.zoneOrder = append(env.zoneOrder, name)
+		}
+		env.zones[name] = &luaZone{Center: rl.NewVector3(x, y, z), Radius: r}
+		ls.Push(lua.LTrue)
+		return 1
+	}))
+	L.SetField(worldTbl, "remove_zone", L.NewFunction(func(ls *lua.LState) int {
+		name := sanitizeText(ls.CheckString(1), 40)
+		if _, ok := env.zones[name]; ok {
+			delete(env.zones, name)
+			for i, n := range env.zoneOrder {
+				if n == name {
+					env.zoneOrder = append(env.zoneOrder[:i], env.zoneOrder[i+1:]...)
+					break
+				}
+			}
+		}
+		return 0
+	}))
+	L.SetField(worldTbl, "in_zone", L.NewFunction(func(ls *lua.LState) int {
+		z, ok := env.zones[sanitizeText(ls.CheckString(1), 40)]
+		ls.Push(lua.LBool(ok && z.Inside))
+		return 1
+	}))
+
+	// ---- the player: teleport (doors, lifts), and sounds from the world folder ----
+	L.SetField(worldTbl, "teleport", L.NewFunction(func(ls *lua.LState) int {
+		x, okX := luaFiniteCoord(ls.CheckNumber(1))
+		y, okY := luaFiniteCoord(ls.CheckNumber(2))
+		z, okZ := luaFiniteCoord(ls.CheckNumber(3))
+		if !okX || !okY || !okZ || time.Since(env.lastTeleport) < luaTeleportCooldown {
+			ls.Push(lua.LFalse)
+			return 1
+		}
+		env.lastTeleport = time.Now()
+		pos := rl.NewVector3(x, y, z)
+		env.pendingTP = &pos
+		ls.Push(lua.LTrue)
+		return 1
+	}))
+	L.SetField(worldTbl, "play_sound", L.NewFunction(func(ls *lua.LState) int {
+		name, ok := cleanWorldSoundName(ls.CheckString(1))
+		vol := float32(ls.OptNumber(2, 1.0))
+		if now := time.Now(); now.Sub(env.soundWindow) >= time.Second {
+			env.soundWindow, env.soundCount = now, 0
+		}
+		if !ok || vol != vol || env.soundCount >= luaMaxSoundsPerSec {
+			ls.Push(lua.LFalse)
+			return 1
+		}
+		env.soundCount++
+		env.sounds = append(env.sounds, luaSoundReq{File: name, Volume: clampFloat32(vol, 0, 1)})
+		ls.Push(lua.LTrue)
+		return 1
+	}))
 	L.SetGlobal("world", worldTbl)
 	loadCtx, cancelLoad := context.WithTimeout(context.Background(), luaLoadBudget)
 	defer cancelLoad()
@@ -2546,7 +2887,33 @@ func (e *LuaWorldEnv) Tick(dt float32, pPos, sPos rl.Vector3, peers int, props m
 	e.spawnPos = sPos
 	e.peerCount = peers
 	e.props = props
+	// Forget overrides for props that no longer exist.
+	for id := range e.propFX {
+		if _, ok := props[id]; !ok {
+			delete(e.propFX, id)
+		}
+	}
 	e.callHook("on_tick", lua.LNumber(dt))
+	// Zone crossings, in the order the zones were added.
+	for _, name := range append([]string(nil), e.zoneOrder...) {
+		if e.L == nil {
+			return
+		}
+		z, ok := e.zones[name]
+		if !ok {
+			continue
+		}
+		inside := rl.Vector3Distance(pPos, z.Center) <= z.Radius
+		if inside == z.Inside {
+			continue
+		}
+		z.Inside = inside
+		if inside {
+			e.callHook("on_zone_enter", lua.LString(name))
+		} else {
+			e.callHook("on_zone_exit", lua.LString(name))
+		}
+	}
 }
 
 func (e *LuaWorldEnv) OnInteract(propID, actorTag string) {
@@ -3783,6 +4150,7 @@ func main() {
 	defer rl.UnloadAudioStream(voiceStream)
 
 	sfx := newSFXBank()
+	worldSounds := newWorldSoundBank()
 	defer sfx.Close()
 
 	var pttMu sync.Mutex
@@ -6533,7 +6901,18 @@ func main() {
 			}
 			ns.mu.RUnlock()
 			luaEnv.Tick(dt, headPos, spawn, pCnt, pMap)
+			if tp, ok := luaEnv.TakeTeleport(); ok {
+				delta := rl.Vector3Subtract(tp, headPos)
+				headPos = tp
+				cam.Position = rl.Vector3Add(cam.Position, delta)
+				cam.Target = rl.Vector3Add(cam.Target, delta)
+				velY = 0
+			}
+			for _, req := range luaEnv.TakeSounds() {
+				worldSounds.Play(activeServer, req.File, req.Volume*cfg.AmbientVol)
+			}
 		}
+		worldSounds.Pump()
 		bodyYaw := float32(math.Atan2(float64(lookVec.X), float64(lookVec.Z)) * (180.0 / math.Pi))
 
 		if (cfg.EnableFog || cfg.HorrorMode) && fogShader.ID > 0 {
@@ -6758,6 +7137,17 @@ func main() {
 			}
 			dPos := pr.Pos
 			dYaw := pr.Yaw
+			if fx, ok := luaEnv.PropFX(pr.PropID); ok {
+				if fx.Hidden {
+					continue
+				}
+				if fx.HasPos {
+					dPos = fx.Pos
+				}
+				if fx.HasYaw {
+					dYaw = fx.Yaw
+				}
+			}
 			lowLbl := strings.ToLower(pr.Text)
 			if strings.Contains(lowLbl, "[spin]") {
 				dYaw += float32(tDraw * 45.0)
