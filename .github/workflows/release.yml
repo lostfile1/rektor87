@@ -1,0 +1,84 @@
+name: Release
+
+# Push a tag like v1.0.0 to build downloads for Linux, Windows and macOS and
+# attach them to a GitHub release. Can also be started by hand from the Actions tab
+# (the files are then kept as workflow artifacts only).
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            name: linux-amd64
+            ext: ""
+          - os: windows-latest
+            name: windows-amd64
+            ext: ".exe"
+          - os: macos-latest
+            name: macos-arm64
+            ext: ""
+    runs-on: ${{ matrix.os }}
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - name: Install client build dependencies (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libgl1-mesa-dev libegl1-mesa-dev libgbm-dev libdrm-dev \
+            libx11-dev libxrandr-dev libxinerama-dev libxcursor-dev libxi-dev \
+            libwayland-dev libxkbcommon-dev libasound2-dev
+      - name: Build
+        run: |
+          out="rektor87-${{ matrix.name }}"
+          mkdir -p "$out"
+          CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o "$out/rektor87-server${{ matrix.ext }}" rektor87_server.go
+          CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o "$out/rektor87-npc${{ matrix.ext }}" rektor87_npc.go
+          CGO_ENABLED=1 go build -trimpath -ldflags="-s -w" -o "$out/rektor87-client${{ matrix.ext }}" rektor87_client.go
+          cp README.md LICENSE.md directory.json "$out/"
+      - name: Package
+        run: |
+          out="rektor87-${{ matrix.name }}"
+          if [ "${{ runner.os }}" = "Windows" ]; then
+            7z a "$out.zip" "$out" > /dev/null
+          else
+            tar -czf "$out.tar.gz" "$out"
+          fi
+      - uses: actions/upload-artifact@v4
+        with:
+          name: rektor87-${{ matrix.name }}
+          path: |
+            rektor87-${{ matrix.name }}.zip
+            rektor87-${{ matrix.name }}.tar.gz
+          if-no-files-found: error
+
+  release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Publish the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release create "$GITHUB_REF_NAME" dist/* --repo "$GITHUB_REPOSITORY" --title "$GITHUB_REF_NAME" --generate-notes

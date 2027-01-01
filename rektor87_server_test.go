@@ -165,6 +165,8 @@ func newTestServer(t *testing.T, placement string) (*Rektor87Server, *httptest.S
 		blockedItems: make(map[string]bool), clients: make(map[string]*ClientConn),
 		props: make(map[string]WireMsg), propAssemblies: make(map[string]*AssetAssembler),
 		ipConns: make(map[string]int), announcedWorlds: make(map[string]StatusResponse),
+		tomlAdmins: make(map[string]bool), inheritedAdmins: make(map[string]bool),
+		modKeys: make(map[string]bool), mutedUntil: make(map[string]time.Time),
 	}
 	srv.reloadConfigFiles(true)
 	mux := http.NewServeMux()
@@ -574,12 +576,18 @@ func (p *testPeer) chatReply(text string) string {
 	p.t.Helper()
 	time.Sleep(300 * time.Millisecond) // chat rate limit
 	p.send(WireMsg{Type: "CHAT", Channel: "global", Text: text})
+	return p.serverText()
+}
+
+// serverText returns the next private message (or error) from the server itself.
+func (p *testPeer) serverText() string {
+	p.t.Helper()
 	deadline := time.Now().Add(3 * time.Second)
 	for {
 		_ = p.conn.SetReadDeadline(deadline)
 		_, raw, err := p.conn.ReadMessage()
 		if err != nil {
-			p.t.Fatalf("no reply to %q: %v", text, err)
+			p.t.Fatalf("no message from the server: %v", err)
 		}
 		var m WireMsg
 		if json.Unmarshal(raw, &m) != nil {
@@ -588,7 +596,7 @@ func (p *testPeer) chatReply(text string) string {
 		if m.Type == "ERROR" {
 			return "ERROR: " + m.Message
 		}
-		if m.Type == "CHAT" && m.PubKey == "" && m.Nick == "REKTOR87" {
+		if m.Type == "CHAT" && m.PubKey == "" && m.Nick == "REKTOR87" && m.Channel == "whisper" {
 			// Skip the greetings every admin gets at login.
 			if strings.Contains(m.Text, "Admin authenticated") || strings.HasPrefix(m.Text, "World management:") {
 				continue
@@ -659,8 +667,11 @@ func TestWorldsCreatedAndOwnedAtRuntime(t *testing.T) {
 	// In his world bob can use admin commands, but he still can't manage worlds.
 	bobInGarden := dialPeerAt(t, ts.URL+"/garden", "bob2", false)
 	_ = bobInGarden // a different key: just proves the world accepts logins
-	if r := bob.chatReply("/delworld garden"); !strings.HasPrefix(r, "ERROR") {
-		t.Errorf("owner /delworld = %q", r)
+	if r := bob.chatReply("/newworld another"); !strings.HasPrefix(r, "ERROR") {
+		t.Errorf("owner /newworld = %q", r)
+	}
+	if r := bob.chatReply("/giveworld main bob"); !strings.HasPrefix(r, "ERROR") {
+		t.Errorf("owner /giveworld = %q", r)
 	}
 
 	// Ownership can be taken back, and given for an existing world.
@@ -700,5 +711,218 @@ func TestWorldsCreatedAndOwnedAtRuntime(t *testing.T) {
 	}
 	if names, _ := discoverWorldFolders(host.worldsDir); len(names) != 0 {
 		t.Errorf("removed world would come back on restart: %v", names)
+	}
+}
+
+// appendTOML adds lines to a world's world.toml and reloads it.
+func appendTOML(t *testing.T, w *Rektor87Server, section, key, line string) {
+	t.Helper()
+	p := filepath.Join(w.worldDir, "world.toml")
+	raw, err := os.ReadFile(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	lines := setTOMLKey(strings.Split(string(raw), "\n"), section, key, line)
+	if err := os.WriteFile(p, []byte(strings.Join(lines, "\n")), 0644); err != nil {
+		t.Fatal(err)
+	}
+	w.reloadConfigFiles(true)
+}
+
+func TestPerWorldPropLimits(t *testing.T) {
+	srv, ts := newTestServer(t, "persistent")
+	appendTOML(t, srv, "rules", "max_props", "max_props = 3")
+	appendTOML(t, srv, "rules", "max_props_per_player", "max_props_per_player = 2")
+	alice := dialPeer(t, ts, "alice", false)
+	bob := dialPeer(t, ts, "bob", false)
+	hash := strings.Repeat("cd", 32)
+	spawn := func(p *testPeer, id string) {
+		time.Sleep(150 * time.Millisecond) // spawn rate limit
+		p.send(WireMsg{Type: "PROP_SPAWN", PropID: id, Hash: hash, Pos: []float32{0, 0, 0}})
+	}
+	spawn(alice, "a1")
+	spawn(alice, "a2")
+	spawn(alice, "a3") // over alice's own limit
+	if e := alice.waitFor("ERROR"); e.Code != "ERR_PROP_LIMIT" || !strings.Contains(e.Message, "limit 2") {
+		t.Errorf("per-player limit: %+v", e)
+	}
+	spawn(bob, "b1")
+	spawn(bob, "b2") // world is full at 3
+	if e := bob.waitFor("ERROR"); e.Code != "ERR_PROP_LIMIT" || !strings.Contains(e.Message, "full") {
+		t.Errorf("world limit: %+v", e)
+	}
+	srv.mu.RLock()
+	n := len(srv.props)
+	srv.mu.RUnlock()
+	if n != 3 {
+		t.Errorf("world holds %d props, want 3", n)
+	}
+	if got := srv.cacheLimitBytes(); got != MaxTotalPropCacheBytes {
+		t.Errorf("default cache limit = %d", got)
+	}
+	appendTOML(t, srv, "rules", "max_cache_mb", "max_cache_mb = 5")
+	if got := srv.cacheLimitBytes(); got != 5*1024*1024 {
+		t.Errorf("configured cache limit = %d", got)
+	}
+}
+
+func TestModerationRoleMuteAndReports(t *testing.T) {
+	host, ts := newTestHost(t, "")
+	srv := host.main
+	admin := dialPeer(t, ts, "boss", false) // first to join: admin
+	mod := dialPeer(t, ts, "mod", false)
+	troll := dialPeer(t, ts, "troll", false)
+	victim := dialPeer(t, ts, "victim", false)
+
+	// Ordinary players can't moderate.
+	if r := troll.chatReply("/mute victim"); !strings.HasPrefix(r, "ERROR") {
+		t.Errorf("player /mute = %q", r)
+	}
+	if r := troll.chatReply("/addmod troll"); !strings.HasPrefix(r, "ERROR") {
+		t.Errorf("player /addmod = %q", r)
+	}
+	if r := admin.chatReply("/addmod mod"); !strings.Contains(r, "is now a moderator") {
+		t.Fatalf("/addmod = %q", r)
+	}
+	if raw, _ := os.ReadFile(filepath.Join(srv.worldDir, "moderators.txt")); !strings.Contains(string(raw), mod.pub) {
+		t.Error("moderator was not saved to moderators.txt")
+	}
+
+	// A report reaches the staff who are online and is kept for /reports.
+	if r := victim.chatReply("/report troll spamming the plaza"); !strings.Contains(r, "sent to the moderators") {
+		t.Errorf("/report = %q", r)
+	}
+	if r := victim.chatReply("/report troll again"); !strings.Contains(r, "wait") {
+		t.Errorf("second /report should be rate-limited, got %q", r)
+	}
+	if r := mod.serverText(); !strings.Contains(r, "Report from victim about troll") {
+		t.Errorf("moderator notification = %q", r)
+	}
+	if r := admin.serverText(); !strings.Contains(r, "Report from victim about troll") {
+		t.Errorf("admin notification = %q", r)
+	}
+	if r := mod.chatReply("/reports"); !strings.Contains(r, "victim reported troll") || !strings.Contains(r, "spamming the plaza") {
+		t.Errorf("/reports = %q", r)
+	}
+
+	// Moderators can mute, but not touch admins, and can't use admin commands.
+	if r := mod.chatReply("/mute boss"); !strings.Contains(r, "can't do that") {
+		t.Errorf("mod muting an admin = %q", r)
+	}
+	if r := mod.chatReply("/setmotd hacked"); !strings.HasPrefix(r, "ERROR") {
+		t.Errorf("mod /setmotd = %q", r)
+	}
+	if r := mod.chatReply("/mute troll 5"); r != "Muted troll for 5 minutes." {
+		t.Errorf("/mute = %q", r)
+	}
+	if r := troll.chatReply("can anyone hear me"); !strings.Contains(r, "You have been muted") && !strings.Contains(r, "You are muted") {
+		t.Errorf("muted player got %q", r)
+	}
+	// A mute survives leaving and coming back with the same key (checked on the server).
+	srv.mu.RLock()
+	_, stillMuted := srv.mutedUntil[troll.pub]
+	srv.mu.RUnlock()
+	if !stillMuted {
+		t.Error("mute not recorded for reconnects")
+	}
+	if r := mod.chatReply("/unmute troll"); r != "Unmuted troll." {
+		t.Errorf("/unmute = %q", r)
+	}
+
+	// Moderators can kick; the kicked player is told why.
+	time.Sleep(300 * time.Millisecond)
+	mod.send(WireMsg{Type: "CHAT", Channel: "global", Text: "/kick troll"})
+	if e := troll.waitFor("ERROR"); e.Code != "ERR_KICKED" {
+		t.Errorf("kicked player got %+v", e)
+	}
+	if r := admin.chatReply("/delmod mod"); !strings.Contains(r, "no longer a moderator") {
+		t.Errorf("/delmod = %q", r)
+	}
+	if r := mod.chatReply("/mute victim"); !strings.HasPrefix(r, "ERROR") {
+		t.Errorf("demoted mod /mute = %q", r)
+	}
+}
+
+func TestPlayerClaimedWorldsAndTemplates(t *testing.T) {
+	claimRetryDelay = 0
+	t.Cleanup(func() { claimRetryDelay = 10 * time.Second })
+	host, ts := newTestHost(t, "", "lobby")
+	boss := dialPeer(t, ts, "boss", false)
+	ann := dialPeer(t, ts, "ann", false)
+
+	// Off by default.
+	if r := ann.chatReply("/claimworld annland"); !strings.Contains(r, "doesn't let players claim") {
+		t.Errorf("claim while disabled = %q", r)
+	}
+
+	// The lobby gets a recognisable look: a script, a sound and a saved prop.
+	lobby := host.lookup("lobby")
+	_ = os.WriteFile(filepath.Join(lobby.worldDir, "world.lua"), []byte("-- lobby script"), 0644)
+	_ = os.MkdirAll(filepath.Join(lobby.worldDir, "sounds"), 0755)
+	_ = os.WriteFile(filepath.Join(lobby.worldDir, "sounds", "door.ogg"), []byte("OggS"), 0644)
+	_ = os.WriteFile(filepath.Join(lobby.worldDir, "rektor87.log"), []byte("private"), 0644)
+	_ = os.WriteFile(filepath.Join(lobby.worldDir, "bans.txt"), []byte(strings.Repeat("e", 64)+"\n"), 0644)
+	appendTOML(t, lobby, "rules", "placement_mode", `placement_mode = "persistent"`)
+	appendTOML(t, lobby, "rules", "admins", fmt.Sprintf("admins = [%q]", strings.Repeat("9", 64)))
+	lobby.mu.Lock()
+	lobby.props["statue"] = WireMsg{Type: "PROP_SPAWN", PropID: "statue", Hash: strings.Repeat("ab", 32), Pos: []float32{1, 2, 3}, PubKey: boss.pub}
+	lobby.mu.Unlock()
+
+	appendTOML(t, host.main, "hosting", "player_worlds", "player_worlds = true")
+	appendTOML(t, host.main, "hosting", "templates", `templates = ["lobby"]`)
+	appendTOML(t, host.main, "hosting", "claimed_max_props", "claimed_max_props = 40")
+
+	// Only listed templates can be copied by players.
+	if r := ann.chatReply("/claimworld annland from main"); !strings.Contains(r, "isn't a template you can use") {
+		t.Errorf("unlisted template = %q", r)
+	}
+	if r := ann.chatReply("/claimworld annland from lobby"); !strings.Contains(r, "is yours") || !strings.Contains(r, "/annland") {
+		t.Fatalf("/claimworld = %q", r)
+	}
+	mine := host.lookup("annland")
+	if mine == nil {
+		t.Fatal("claimed world is not hosted")
+	}
+	mine.mu.RLock()
+	owner, isAdmin, templAdmin, nProps, limit, title := mine.ownerKey, mine.adminKeys[ann.pub], mine.adminKeys[strings.Repeat("9", 64)], len(mine.props), mine.maxProps, mine.worldTitle
+	mine.mu.RUnlock()
+	if owner != ann.pub || !isAdmin {
+		t.Errorf("owner=%q admin=%v, want ann as both", owner, isAdmin)
+	}
+	if templAdmin {
+		t.Error("the template's admin was carried into the copy")
+	}
+	if nProps != 1 || limit != 40 || title != "annland" {
+		t.Errorf("copy has props=%d limit=%d title=%q, want 1, 40, annland", nProps, limit, title)
+	}
+	for _, f := range []string{"world.lua", "sounds/door.ogg", "world_props.json"} {
+		if _, err := os.Stat(filepath.Join(mine.worldDir, filepath.FromSlash(f))); err != nil {
+			t.Errorf("template file %s was not copied", f)
+		}
+	}
+	if _, err := os.Stat(filepath.Join(mine.worldDir, "rektor87.log")); err == nil {
+		t.Error("the template's log was copied")
+	}
+	if raw, _ := os.ReadFile(filepath.Join(mine.worldDir, "bans.txt")); strings.Contains(string(raw), "eeee") {
+		t.Error("the template's ban list was copied")
+	}
+
+	// One world per player, and the quota frees up when they remove it.
+	if r := ann.chatReply("/claimworld second"); !strings.Contains(r, "already own 1") {
+		t.Errorf("second claim = %q", r)
+	}
+	if r := ann.chatReply("/delworld lobby"); !strings.HasPrefix(r, "ERROR") {
+		t.Errorf("player removing someone else's world = %q", r)
+	}
+	if r := ann.chatReply("/delworld annland"); !strings.Contains(r, "offline") {
+		t.Errorf("owner /delworld = %q", r)
+	}
+	if host.worldsOwnedBy(ann.pub) != 0 {
+		t.Error("quota not freed after removing the world")
+	}
+
+	// Admins can use any world as a template.
+	if r := boss.chatReply("/newworld plaza2 from main"); !strings.Contains(r, "copied from main") {
+		t.Errorf("/newworld from = %q", r)
 	}
 }

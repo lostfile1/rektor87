@@ -20,6 +20,10 @@ A small, self-hosted 3D virtual world written in Go. One server binary, one desk
 
 Each program is a standalone `package main` file, so Go commands name the file explicitly (`go build rektor87_server.go`). `build.sh` does that for you.
 
+## Download
+
+Ready-made builds for Linux, Windows and macOS are attached to each [release](https://github.com/lostfile1/rektor87/releases) (created when a `v*` tag is pushed). To build from source instead, read on.
+
 ## Quick start
 
 **You need:** Go 1.23+. The client also needs a C compiler and the Raylib system libraries. On Debian/Ubuntu:
@@ -98,7 +102,7 @@ The **first player to connect becomes admin** (saved to `world.toml`; bots are s
 | `world.toml`, `environment.glb`, `world.lua` | The world itself | yes |
 | other `.glb`, images, audio | Extra assets you add | yes |
 | `world_props.json`, `backups/` | Saved props and rollback snapshots | no |
-| `bans.txt`, `banned_ips.txt`, `banned_hwids.txt`, `blocked_items.txt`, `builders.txt` | Moderation lists (edited live, reloaded automatically) | no |
+| `bans.txt`, `banned_ips.txt`, `banned_hwids.txt`, `blocked_items.txt`, `builders.txt`, `moderators.txt` | Moderation lists (edited live, reloaded automatically) | no |
 | `rektor87.log`, `audit.log`, `prop_cache/` | Logs and cached uploads | no |
 
 Only world assets (`.toml`, `.glb`, `.gltf`, `.bin`, `.lua`, common image and audio types) are served; everything else in the folder stays private. `/status.json` and `/directory.json` are always available.
@@ -141,9 +145,99 @@ Server admins can manage worlds from chat, in any world, with no restart (the se
 | `/takeworld <world> <player>` | Removes that admin again. |
 | `/delworld <name>` | Takes a world offline. Its folder is kept, renamed to `.removed-<name>-<time>`; rename it back and restart to restore it. |
 
+With an optional `from <world>` at the end, `/newworld` copies an existing world — its settings, environment, script, sounds and props — as the starting point: `/newworld arena2 from arena`. Staff lists, bans, logs and backups are not copied.
+
 A world owner has the normal admin commands inside their world (`/setenv`, `/setmotd`, `/kick`, `/addadmin`, `/deladmin`, …) but can't create, remove or hand out worlds. Owners are stored in that world's own `world.toml` under `[rules] admins`.
 
 The server console has `newworld <name>` and `delworld <name>` too.
+
+### Letting players claim their own world
+
+Off by default. Turn it on in the **main** world's `world.toml`:
+
+```toml
+[hosting]
+player_worlds = true          # any player may /claimworld
+worlds_per_player = 1
+templates = ["lobby"]         # worlds players may copy when claiming
+claimed_max_props = 128       # limits written into each claimed world
+claimed_max_cache_mb = 64
+```
+
+Players then type `/claimworld <name>` or `/claimworld <name> from lobby`. They become owner and admin of that world only, and can remove it again with `/delworld <name>` (which frees their slot). Claims are limited per player and per connection address, the server never hosts more than 64 worlds, and only the 16 most recently removed player worlds are kept on disk.
+
+## Moderation
+
+Every world has three levels of staff:
+
+| Role | How you get it | Can do |
+| --- | --- | --- |
+| Admin | `world.toml`, `-admin`, `/addadmin`, or owning the world | everything in that world |
+| Moderator | `/addmod <player>` by an admin (stored in `moderators.txt`) | `/kick`, `/mute <player> [minutes]`, `/unmute`, `/reports` |
+| Player | — | `/report <player> <what happened>` |
+
+- A muted player can't chat or use voice until the mute ends (10 minutes unless a time is given); leaving and rejoining doesn't lift it. They can still send a report.
+- Reports go to the admins and moderators who are online, are shown by `/reports`, and are written to `audit.log`.
+- Moderators can't act on admins or on each other. `/delmod` and `/mods` are for admins.
+
+## World limits
+
+Each world has its own caps, set under `[rules]` in its `world.toml`:
+
+```toml
+[rules]
+max_props = 512              # props in the whole world
+max_props_per_player = 32    # props one player may own
+max_cache_mb = 512           # disk space for uploaded prop files
+```
+
+World owners can't change these from inside the game; only whoever can edit the file can. Worlds that players claim start with the `claimed_*` values from `[hosting]`.
+
+## World scripting
+
+Each world can ship a `world.lua`. Every player's client downloads and runs it in a sandbox (no file or network access, a time limit per call), so what a script does is seen by the player it happens to — a door that opens when you walk up opens for you.
+
+**Callbacks you can define**
+
+| Function | Called when |
+| --- | --- |
+| `on_tick(dt)` | every frame |
+| `on_zone_enter(name)` / `on_zone_exit(name)` | you walk into or out of a zone |
+| `on_interact(prop_id, who)` | a player presses `E` on a prop |
+| `on_chat(sender, text)` | a chat line arrives |
+
+**The `world` API**
+
+| Call | What it does |
+| --- | --- |
+| `world.player_pos()`, `world.spawn_pos()` | `x, y, z` |
+| `world.peer_count()`, `world.time()`, `world.dist(x1,y1,z1, x2,y2,z2)` | info and helpers |
+| `world.set_hud(text)`, `world.notify(text)` | banner text, chat notice |
+| `world.add_zone(name, x, y, z, radius)`, `world.remove_zone(name)`, `world.in_zone(name)` | trigger zones (up to 64) |
+| `world.props()`, `world.find_prop(label)`, `world.prop_label(id)`, `world.prop_pos(id)`, `world.nearest_prop()`, `world.prop_count()` | look props up; `find_prop` matches part of a label |
+| `world.move_prop(id, x, y, z)`, `world.turn_prop(id, degrees)`, `world.show_prop(id, visible)`, `world.reset_prop(id)` | move, turn or hide a prop for this player (the saved world is untouched) |
+| `world.teleport(x, y, z)` | move the player (lifts, doors) |
+| `world.play_sound(file [, volume])` | play a `.wav`, `.ogg`, `.mp3` or `.flac` from the world folder (max 2 MB each) |
+
+A sliding door that opens as you approach:
+
+```lua
+local door = nil
+world.add_zone("doorway", 0, 2, -6, 3)
+
+function on_zone_enter(name)
+    door = door or world.find_prop("door")       -- a prop labelled "door"
+    if name == "doorway" and door then
+        local x, y, z = world.prop_pos(door)
+        world.move_prop(door, x + 2, y, z)
+        world.play_sound("sounds/door.ogg")
+    end
+end
+
+function on_zone_exit(name)
+    if name == "doorway" and door then world.reset_prop(door) end
+end
+```
 
 ## Public world list
 
@@ -183,6 +277,8 @@ Press `Tab` in the client to see worlds you can join. The list is built from thr
 - Logins are signed challenges bound to the host name the player dialled, so one server can't replay a visitor's login against another. This only protects your server if it knows its own name: **on a public server always pass `-domain <hostname or IP players connect to>`**. Without it the server accepts any name (fine for LAN and local testing).
 
 ## Development
+
+Every push and pull request runs the tests on GitHub Actions (`.github/workflows/ci.yml`). Pushing a tag such as `v1.0.0` builds the downloads and publishes a release (`release.yml`).
 
 ```sh
 ./build.sh test                                                   # vet + tests for everything
